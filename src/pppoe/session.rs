@@ -52,7 +52,7 @@ pub fn parse_eth_header(frame: &[u8]) -> Result<(EthHeader, usize)> {
 /// A decoded 0x8864 session frame: the assigned session id plus the byte range
 /// of the PPP payload within the original frame.
 ///
-/// P1 does NOT parse PPP. `ppp_start..ppp_end` indexes the caller's frame
+/// This does NOT parse PPP. `ppp_start..ppp_end` indexes the caller's frame
 /// slice; the caller reads the PPP payload there. The range is already
 /// validated against the PPPoE LENGTH field, so indexing it cannot fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

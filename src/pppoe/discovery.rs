@@ -143,7 +143,7 @@ pub fn build_padr(
 }
 
 /// Build a PADT Ethernet frame: unicast to the AC, carries the SESSION_ID,
-/// terminates the session. P1 builds it; the FSM does not require it.
+/// terminates the session. Provided for callers; the FSM does not require it.
 pub fn build_padt(src: MacAddr, ac: MacAddr, session_id: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(ETH_HDR_LEN + PPPOE_HDR_LEN);
     put_eth_header(&mut out, ac, src, ETHERTYPE_DISCOVERY);
@@ -354,7 +354,7 @@ impl Discovery {
                 if !host_uniq_matches(&self.host_uniq, &packet.host_uniq) {
                     return Action::Idle;
                 }
-                // First valid PADO wins; later PADOs are ignored (P5 picks).
+                // First valid PADO wins; later PADOs are ignored.
                 let ac = packet.eth.src;
                 self.ac_mac = Some(ac);
                 self.ac_cookie = packet.ac_cookie.clone();
