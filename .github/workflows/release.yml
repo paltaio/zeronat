@@ -89,25 +89,47 @@ jobs:
 
       - name: Build
         env:
-          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no --cfg curve25519_dalek_backend="serial"'
+          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Cllvm-args=-enable-global-merge-func'
           # Static non-PIE link through rustc's bundled lld, with identical
           # code folding; the cross images ship no lld of their own.
           MUSL_RUSTFLAGS: '-Crelocation-model=static -Ctarget-feature=+crt-static -Clinker-features=+lld -Clink-self-contained=+linker -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--build-id=none -Clink-arg=-Wl,-z,noseparate-code -Clink-arg=-Wl,--no-eh-frame-hdr -Clink-arg=-Wl,-O2'
+          # Route cross GCC to rustc's bundled lld via a -B wrapper inside /target.
+          GNU_RUSTFLAGS: '-Clink-arg=-B/target/.cross-lld -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--build-id=none -Clink-arg=-Wl,-z,noseparate-code -Clink-arg=-Wl,--no-eh-frame-hdr -Clink-arg=-Wl,-O2'
           ZERONAT_RELEASE_PUBKEY: ${{ startsWith(github.ref, 'refs/tags/') && vars.ZERONAT_RELEASE_PUBKEY || needs.throwaway-key.outputs.pubkey }}
         run: |
           case "${{ matrix.target }}" in
             *-musl*) RUSTFLAGS="$RUSTFLAGS $MUSL_RUSTFLAGS" ;;
+            *-gnu*)
+              mkdir -p target/.cross-lld
+              printf '#!/bin/sh\nexec /rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld -flavor gnu "$@"\n' > target/.cross-lld/ld
+              chmod +x target/.cross-lld/ld
+              RUSTFLAGS="$RUSTFLAGS $GNU_RUSTFLAGS"
+              ;;
           esac
-          if [ "${{ matrix.target }}" = armv7-unknown-linux-musleabihf ]; then
-            RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+thumb-mode"
-          fi
+          case "${{ matrix.target }}" in
+            x86_64-*|aarch64-*) RUSTFLAGS="$RUSTFLAGS -Cllvm-args=-enable-machine-outliner=always" ;;
+            armv7-*) RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+thumb-mode -Cllvm-args=-enable-machine-outliner=always" ;;
+            mips*) RUSTFLAGS="$RUSTFLAGS -Crelocation-model=static -Cllvm-args=-mips-tail-calls=1" ;;
+          esac
           export RUSTFLAGS
           cross build --release --locked \
             -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size \
             --target ${{ matrix.target }}
 
       - name: Package
-        run: install -D "target/${{ matrix.target }}/release/zeronat" "out/zeronat"
+        run: |
+          install -D "target/${{ matrix.target }}/release/zeronat" "out/zeronat"
+          case "${{ matrix.target }}" in
+            mips*)
+              sysroot="$(rustc --print sysroot)"
+              host="$(rustc -vV | sed -n 's/^host: //p')"
+              LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                "$sysroot/lib/rustlib/$host/bin/rust-objcopy" \
+                -R .pdr -R .comment -R .mdebug.abi32 -R .mdebug.abi64 \
+                "out/zeronat" "out/zeronat.tmp"
+              mv -f "out/zeronat.tmp" "out/zeronat"
+              ;;
+          esac
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -158,7 +180,7 @@ jobs:
 
       - name: Build
         env:
-          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no --cfg curve25519_dalek_backend="serial"'
+          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Cllvm-args=-enable-global-merge-func -Cllvm-args=-enable-machine-outliner=always'
           ZERONAT_RELEASE_PUBKEY: ${{ startsWith(github.ref, 'refs/tags/') && vars.ZERONAT_RELEASE_PUBKEY || needs.throwaway-key.outputs.pubkey }}
         run: |
           cargo zigbuild --release --locked \
@@ -208,7 +230,7 @@ jobs:
       - name: Build
         env:
           XWIN_ACCEPT_LICENSE: "1"
-          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort --cfg curve25519_dalek_backend="serial"'
+          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cllvm-args=-enable-global-merge-func'
         run: |
           cargo xwin build --release --locked \
             -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size \
