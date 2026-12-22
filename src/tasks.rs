@@ -30,6 +30,10 @@ struct Tasks {
 struct Registry {
     tasks: Mutex<Tasks>,
     empty: Notify,
+    // Cancelling serve can leave aborted tasks waiting for their last poll.
+    // Each registration outlives its future and the resources it owns.
+    #[cfg(unix)]
+    _log: Option<Arc<crate::secret::diagnostic::ServerLogGuard>>,
 }
 
 impl Registry {
@@ -78,15 +82,27 @@ pub(crate) struct TaskTracker {
 
 impl Default for TaskTracker {
     fn default() -> Self {
-        Self {
-            registry: Arc::default(),
-            parent: None,
-            shutdown: watch::channel(false).0,
-        }
+        Self::new(Registry::default())
     }
 }
 
 impl TaskTracker {
+    fn new(registry: Registry) -> Self {
+        Self {
+            registry: Arc::new(registry),
+            parent: None,
+            shutdown: watch::channel(false).0,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn with_log(log: Arc<crate::secret::diagnostic::ServerLogGuard>) -> Self {
+        Self::new(Registry {
+            _log: Some(log),
+            ..Registry::default()
+        })
+    }
+
     /// Session drivers stop independently and remain joinable by the server.
     pub fn child(&self) -> Self {
         Self {

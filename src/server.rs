@@ -461,7 +461,7 @@ pub(crate) struct Server {
     ready: Arc<Notify>,
     tasks: crate::tasks::TaskTracker,
     fatal_tx: watch::Sender<Option<String>>,
-    persistence: tokio::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    persistence: tokio::sync::Mutex<Option<oneshot::Receiver<Result<config::codec::Generation>>>>,
     save_aborted: Arc<AtomicBool>,
     /// Swapped whole when the config file's `[[clients]]` change; a handshake
     /// takes the table current when it starts.
@@ -494,6 +494,8 @@ pub(crate) struct Server {
     relay_legs: Mutex<HashMap<u64, Claim>>,
     routes: Mutex<HashMap<RouteKey, Route>>,
     listeners: Mutex<HashMap<RouteKey, ListenerHandle>>,
+    // A CLI pin survives a failed bind, which leaves no live handle.
+    cli_listeners: Vec<RouteKey>,
     handshakes: Arc<Semaphore>,
     config_path: Option<PathBuf>,
     /// None uses --client. A runtime edit can explicitly select an empty list.
@@ -1378,6 +1380,8 @@ pub struct BootedServer {
     _firewall: Option<Arc<crate::tap::EbtablesGuard>>,
     #[cfg(target_os = "linux")]
     _iface_lock: Option<Arc<crate::tap::RawIfaceLock>>,
+    #[cfg(unix)]
+    _log: Arc<crate::secret::diagnostic::ServerLogGuard>,
 }
 
 static SIGNAL_EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -1460,17 +1464,45 @@ impl Drop for Startup {
     }
 }
 
+/// Check for interruption before the first server boot in the CLI.
+pub fn startup_cancelled() -> bool {
+    SIGNAL_EPOCH.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(unix)]
+static STARTUP_CANCEL_PIPE: std::sync::OnceLock<(std::io::PipeReader, std::io::PipeWriter)> =
+    std::sync::OnceLock::new();
+
+#[cfg(unix)]
+pub(crate) fn startup_cancel_pipe() -> Option<&'static std::io::PipeReader> {
+    STARTUP_CANCEL_PIPE.get().map(|(reader, _)| reader)
+}
+
 /// Share the sigaction registry with Tokio across repeated boots.
 pub fn install_startup_signals() -> Result<()> {
     #[cfg(unix)]
     {
         static INSTALLED: std::sync::OnceLock<std::io::Result<()>> = std::sync::OnceLock::new();
         let result = INSTALLED.get_or_init(|| {
+            use std::os::fd::AsRawFd;
+            let (reader, writer) = std::io::pipe()?;
+            let wake = writer.as_raw_fd();
+            for fd in [reader.as_raw_fd(), wake] {
+                // SAFETY: both pipe ends are open and owned by this initializer.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            // Keep both ends alive even if only the first registration succeeds.
+            STARTUP_CANCEL_PIPE
+                .set((reader, writer))
+                .map_err(|_| std::io::Error::other("startup pipe already installed"))?;
             for signal in [libc::SIGINT, libc::SIGTERM] {
-                // SAFETY: the handler only increments a process-wide atomic.
+                // SAFETY: write is signal-safe. A full pipe already wakes the reader.
                 unsafe {
-                    signal_hook_registry::register(signal, || {
+                    signal_hook_registry::register(signal, move || {
                         SIGNAL_EPOCH.fetch_add(1, Ordering::SeqCst);
+                        libc::write(wake, b"x".as_ptr().cast(), 1);
                     })?;
                 }
             }
@@ -1669,6 +1701,8 @@ fn open_device(settings: &ServerSettings) -> Result<OpenedDevice> {
 #[inline(never)]
 pub fn boot(settings: ServerSettings) -> Result<BootedServer> {
     let startup = Startup::begin()?;
+    #[cfg(unix)]
+    let log = Arc::new(crate::secret::diagnostic::server_log());
     let cancel = Some(startup.cancelled.as_ref());
     crate::secret::check_entropy_readiness(Duration::from_secs(5), cancel)
         .map_err(|e| startup.interrupted(e.into()))?;
@@ -1752,6 +1786,9 @@ pub fn boot(settings: ServerSettings) -> Result<BootedServer> {
     };
 
     startup.check()?;
+    #[cfg(unix)]
+    let tasks = crate::tasks::TaskTracker::with_log(log.clone());
+    #[cfg(not(unix))]
     let tasks = crate::tasks::TaskTracker::default();
     let fatal_tx = watch::channel(None).0;
     #[cfg(not(target_os = "linux"))]
@@ -1860,6 +1897,11 @@ pub fn boot(settings: ServerSettings) -> Result<BootedServer> {
                 .collect(),
         ),
         listeners: Mutex::new(HashMap::new()),
+        cli_listeners: listeners
+            .iter()
+            .filter(|l| l.cli_locked || l.source == Source::Cli)
+            .map(|l| (l.bind_ip, l.proto, l.port))
+            .collect(),
         handshakes: Arc::new(Semaphore::new(MAX_INFLIGHT_HANDSHAKES)),
         config_path,
         file_clients: Mutex::new((!file_clients.is_empty()).then_some(file_clients)),
@@ -1873,6 +1915,7 @@ pub fn boot(settings: ServerSettings) -> Result<BootedServer> {
                 exit_iface: file_exit_iface,
                 ..Default::default()
             },
+            generation: None,
             malformed: settings.malformed_config,
             worker: None,
         }),
@@ -1880,6 +1923,8 @@ pub fn boot(settings: ServerSettings) -> Result<BootedServer> {
         switch,
     });
     Ok(BootedServer {
+        #[cfg(unix)]
+        _log: log,
         srv,
         listeners,
         udp_control,
@@ -2002,7 +2047,7 @@ impl Server {
         let ((), first) = tokio::join!(drain, save());
         // An admin task can register a write after the first check sees an empty slot.
         match (first, save().await) {
-            (Ok(first), Ok(last)) => first.and(last),
+            (Ok(first), Ok(last)) => first.and(last).map(|_| ()),
             _ => {
                 self.save_aborted.store(true, Ordering::Release);
                 crate::elog!("warning: config persistence timed out during shutdown");
@@ -2809,20 +2854,16 @@ impl Server {
         }
     }
 
-    /// Serialize the file-owned topology and write it crash-safely to the backing
-    /// config. A runtime-only node (no `config_path`) never writes. The write runs
-    /// under `save_lock` so two concurrent admin saves cannot interleave, and the
-    /// blocking fsync+rename runs on a blocking thread so no tokio worker stalls.
-    ///
-    /// Only `Source::File` listeners and routes are serialized: CLI- and runtime-
-    /// owned entries stay live in memory and are merely excluded from the file. The
-    /// `[server]` table is preserved verbatim from the loaded file, so a CLI
-    /// override of id/control is never baked into the saved config.
-    async fn persist_locked(&self, state: &ConfigState) -> Result<()> {
+    async fn persist_locked(
+        &self,
+        state: &mut ConfigState,
+        next_server: config::ServerConfig,
+    ) -> Result<()> {
         let Some(path) = self.config_path.clone() else {
             return Ok(());
         };
-        let text = self.file_config_text(&state.server);
+        let text = config::serialize(&next_server);
+        let generation = state.generation;
         let mut slot = self.persistence.lock().await;
         let (tx, rx) = oneshot::channel();
         let aborted = self.save_aborted.clone();
@@ -2830,107 +2871,74 @@ impl Server {
         // This worker owns only the snapshot and can outlive a timed-out shutdown.
         std::thread::Builder::new().spawn(move || {
             let _ = tx.send(config::codec::save_atomic_with_abort(
-                &path, &text, &aborted,
+                &path,
+                &text,
+                &aborted,
+                Some(&generation),
             ));
         })?;
         *slot = Some(rx);
         drop(slot);
-        self.finish_save().await
+        let saved = self
+            .finish_save()
+            .await?
+            .ok_or("config save drained by shutdown")?;
+        state.generation = Some(saved);
+        state.server = next_server;
+        state.malformed = None;
+        Ok(())
     }
 
-    async fn finish_save(&self) -> Result<()> {
+    async fn finish_save(&self) -> Result<Option<config::codec::Generation>> {
         let mut slot = self.persistence.lock().await;
         let Some(rx) = slot.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         // Await by reference so cancelling the requester leaves the save joinable.
         let result = rx.await;
         *slot = None;
-        result.map_err(|e| errf!("config save worker failed: {e}"))?
+        result
+            .map_err(|e| errf!("config save worker failed: {e}"))?
+            .map(Some)
     }
 
-    /// The file-owned topology serialized as the backing config's text.
-    /// Snapshots each map independently, releasing one lock before taking the
-    /// next, so a save never holds two of the maps at once.
-    #[inline(never)]
-    fn file_config_text(&self, server: &config::ServerConfig) -> String {
-        let listeners: Vec<config::CfgListener> = self
-            .listeners
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, h)| h.source == Source::File)
-            .map(|(&(bind_ip, proto, port), _)| config::CfgListener {
-                bind_ip,
-                proto,
-                port,
-            })
-            .collect();
-        let routes: Vec<config::CfgRoute> = self
-            .routes
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, r)| r.source == Source::File)
-            .map(|(&(bind_ip, proto, port), r)| config::CfgRoute {
-                bind_ip,
-                proto,
-                port,
-                client: r.client_id.clone(),
-            })
-            .collect();
-        let cfg = config::ServerConfig {
-            clients: self
-                .file_clients
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_default(),
-            listeners,
-            routes,
-            ..server.clone()
-        };
-        config::serialize(&cfg)
+    fn replace_clients(&self, entries: Vec<config::CfgClient>) -> Result<()> {
+        let prepared = self.prepare_clients((!entries.is_empty()).then_some(entries))?;
+        self.install_clients("config", prepared);
+        Ok(())
     }
 
-    fn replace_clients(&self, mut entries: Vec<config::CfgClient>) -> Result<()> {
-        self.update_clients("config", &mut |list| {
-            *list = std::mem::take(&mut entries);
-            Ok(())
-        })
-    }
-
-    /// Edit the `[[clients]]` list and apply the result: rebuild the credential
-    /// table and drop the live sessions whose credential was removed or
-    /// changed. Only an empty config reload restores the initial CLI fallback.
-    /// A failed edit or an invalid list leaves the credentials unchanged.
-    #[inline(never)]
-    fn update_clients(
-        &self,
-        source: &str,
-        edit: &mut dyn FnMut(&mut Vec<config::CfgClient>) -> Result<()>,
-    ) -> Result<()> {
-        let mut list = self.file_clients.lock().unwrap();
-        let mut next = list.as_ref().unwrap_or(&self.cli_clients).clone();
-        edit(&mut next)?;
-        let fallback = source == "config" && next.is_empty();
-        let specs = if fallback {
-            client_specs(&[], &self.cli_clients, self.seed.as_ref())?
-        } else {
-            client_specs(&next, &[], self.seed.as_ref())?
+    // None restores CLI credentials. An explicit empty list revokes all clients.
+    fn prepare_clients(&self, entries: Option<Vec<config::CfgClient>>) -> Result<PreparedClients> {
+        let specs = match &entries {
+            Some(next) => client_specs(next, &[], self.seed.as_ref())?,
+            None => client_specs(&[], &self.cli_clients, self.seed.as_ref())?,
         };
         let table = Arc::new(client_table(
             &specs,
             self.admin_psk.as_ref(),
             self.discovery_psk.as_ref(),
         )?);
+        Ok(PreparedClients { entries, table })
+    }
+
+    #[inline(never)]
+    fn install_clients(&self, source: &str, prepared: PreparedClients) {
+        let PreparedClients { entries, table } = prepared;
+        let mut list = self.file_clients.lock().unwrap_or_else(|e| e.into_inner());
         let by_id = |t: &ClientCredentials| -> HashMap<String, [u8; 32]> {
             t.values().map(|(id, psk)| (id.clone(), *psk)).collect()
         };
         let new = by_id(&table);
         // Registration and bridge claims take these locks in the same order.
-        let clients = self.clients.lock().unwrap();
-        let old = std::mem::replace(&mut *self.client_credentials.write().unwrap(), table);
+        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(
+            &mut *self
+                .client_credentials
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
+            table,
+        );
         for (id, handle) in clients.iter() {
             if new
                 .get(id)
@@ -2940,7 +2948,7 @@ impl Server {
             }
         }
         drop(clients);
-        *list = (!fallback).then_some(next);
+        *list = entries;
         drop(list);
 
         let old = by_id(&old);
@@ -2972,11 +2980,9 @@ impl Server {
                 summary.push(format!("{what} {}", ids.join(", ")));
             }
         }
-        if summary.is_empty() {
-            return Ok(());
+        if !summary.is_empty() {
+            crate::elog!("{source}: clients changed: {}", summary.join("; "));
         }
-        crate::elog!("{source}: clients changed: {}", summary.join("; "));
-        Ok(())
     }
 
     /// A client entry for `client_id` with `secret`, or with the credential
@@ -2995,10 +3001,16 @@ impl Server {
     }
 }
 
+struct PreparedClients {
+    entries: Option<Vec<config::CfgClient>>,
+    table: Arc<ClientCredentials>,
+}
+
 #[derive(Default)]
 struct ConfigState {
-    // Only the [server] fields are kept here. They take effect on restart.
+    // Keep file-owned listeners and routes even when a listener fails to bind.
     server: config::ServerConfig,
+    generation: Option<config::codec::Generation>,
     malformed: Option<[u8; 32]>,
     worker: Option<oneshot::Receiver<config::FileRead>>,
 }
@@ -3021,6 +3033,8 @@ impl ConfigState {
         &mut self,
         path: PathBuf,
         watch: Option<oneshot::Sender<FileWatch>>,
+        shutdown: watch::Receiver<bool>,
+        aborted: Arc<AtomicBool>,
     ) -> Result<config::FileRead> {
         // A cancelled requester can leave a read in progress. Its snapshot
         // predates this edit, so reap it before starting a fresh read.
@@ -3040,7 +3054,12 @@ impl ConfigState {
                 let _enter = runtime.enter();
                 let _ = tx.send(FileWatch::new(&path));
             }
-            let _ = done.send(config::load_optional_for_recovery(&path));
+            let cancelled = || {
+                *shutdown.borrow()
+                    || shutdown.has_changed().is_err()
+                    || aborted.load(Ordering::Acquire)
+            };
+            let _ = done.send(config::load_optional_for_recovery(&path, &cancelled));
         })?;
         self.worker = Some(worker);
         self.join().await
@@ -3060,21 +3079,36 @@ impl Server {
             crate::elog!("previous config save failed: {e}");
         }
         let mut shutdown = self.tasks.subscribe();
-        let read = until_cancelled(state.read(path.clone(), watch), &mut shutdown)
-            .await
-            .ok_or_else(|| LoadError::Unreadable("config reload cancelled".into()))?
-            .map_err(LoadError::Unreadable)?;
+        let read = until_cancelled(
+            state.read(
+                path.clone(),
+                watch,
+                shutdown.clone(),
+                self.save_aborted.clone(),
+            ),
+            &mut shutdown,
+        )
+        .await
+        .ok_or_else(|| LoadError::Unreadable("config reload cancelled".into()))?
+        .map_err(LoadError::Unreadable)?;
         let clients = match read {
-            Ok(Some(mut file)) => {
-                let clients = std::mem::take(&mut file.clients);
-                file.listeners = Vec::new();
-                file.routes = Vec::new();
+            Ok(Some((file, generation))) => {
+                state.generation = Some(generation);
                 state.server = file;
-                clients
+                state.server.clients.clone()
             }
             // Keep the resolved settings when startup moved a malformed file aside.
-            Ok(None) => Vec::new(),
-            Err((LoadError::Malformed(_), Some(digest))) if Some(digest) == state.malformed => {
+            Ok(None) => {
+                state.generation = None;
+                state.server.clients.clear();
+                state.server.listeners.clear();
+                state.server.routes.clear();
+                Vec::new()
+            }
+            Err((LoadError::Malformed(_), Some(generation)))
+                if Some(generation.digest) == state.malformed =>
+            {
+                state.generation = Some(generation);
                 return Ok(());
             }
             Err((error, _)) => {
@@ -3142,7 +3176,12 @@ async fn apply_mutation(srv: &Arc<Server>, req: Msg) -> (bool, String) {
         );
     }
     if let Msg::DisconnectClient { client_id } = &req {
-        return match srv.clients.lock().unwrap().get(client_id) {
+        return match srv
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(client_id)
+        {
             Some(handle) => {
                 handle.cancel.send(true).ok();
                 (true, String::new())
@@ -3167,22 +3206,67 @@ async fn apply_mutation(srv: &Arc<Server>, req: Msg) -> (bool, String) {
             )
         }
     };
+    #[cfg(target_os = "linux")]
+    if srv.switch.as_ref().and_then(|sw| sw.raw_fd()).is_some()
+        && (!state.server.listeners.is_empty()
+            || !state.server.routes.is_empty()
+            || state.server.exit.is_some()
+            || state.server.exit_iface.is_some())
+    {
+        return (
+            false,
+            "raw mode conflicts with configured listeners, routes, exit or exit_iface".into(),
+        );
+    }
+    let mut next_server = state.server.clone();
+    let mut clients = None;
     let applied = match req {
+        Msg::AddClient { .. } | Msg::SetClientSecret { .. } | Msg::RemoveClient { .. } => {
+            prepare_client_mutation(srv, req).map(|prepared| clients = Some(prepared))
+        }
         Msg::AddListener {
             bind_ip,
             proto,
             port,
-        } => spawn_listener(srv, bind_ip, proto, port, mutation_source(srv), false).await,
-        other => apply_sync_mutation(srv, other),
-    };
-    match applied {
-        Ok(()) => {
-            let result = save_after_mutation(srv, &state).await;
-            if result.0 {
-                state.malformed = None;
+        } => {
+            let listener = config::CfgListener {
+                bind_ip,
+                proto,
+                port,
+            };
+            if srv.cli_listeners.contains(&(bind_ip, proto, port)) {
+                return (
+                    false,
+                    format!(
+                        "listener {bind_ip} {} {port} already exists",
+                        proto_name(proto)
+                    ),
+                );
+            }
+            let missing = !next_server.listeners.contains(&listener);
+            // A failed save can leave the file behind the live registry.
+            let retry = missing
+                && srv.config_path.is_some()
+                && srv
+                    .listeners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&(bind_ip, proto, port))
+                    .is_some_and(|h| h.source == Source::File && !h.cli_locked);
+            let result = if retry {
+                Ok(())
+            } else {
+                spawn_listener(srv, bind_ip, proto, port, mutation_source(srv), false).await
+            };
+            if result.is_ok() && missing {
+                next_server.listeners.push(listener);
             }
             result
         }
+        other => apply_sync_mutation(srv, &mut next_server, other),
+    };
+    match applied {
+        Ok(()) => save_after_mutation(srv, &mut state, next_server, clients).await,
         Err(e) => (false, e.to_string()),
     }
 }
@@ -3196,31 +3280,24 @@ fn mutation_source(srv: &Server) -> Source {
     }
 }
 
-/// Apply a mutation that touches only the registry: everything but a listener
-/// add, which has to bind. An unknown message is an error like a refused one.
 #[inline(never)]
-fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
+fn apply_sync_mutation(srv: &Server, file: &mut config::ServerConfig, req: Msg) -> Result<()> {
     match req {
         Msg::RemoveListener {
             bind_ip,
             proto,
             port,
         } => {
-            // A CLI-locked listener is owned by the process args; refuse to remove
-            // it so the operator does not silently lose a pinned forward.
-            if srv
-                .listeners
-                .lock()
-                .unwrap()
-                .get(&(bind_ip, proto, port))
-                .is_some_and(|h| h.cli_locked)
-            {
-                return Err(errf!(
-                    "listener {bind_ip} {} {port} is controlled by CLI args",
-                    proto_name(proto)
-                ));
-            }
-            remove_listener(srv, (bind_ip, proto, port))
+            let key = (bind_ip, proto, port);
+            let configured = srv.config_path.is_some()
+                && file
+                    .listeners
+                    .iter()
+                    .any(|l| (l.bind_ip, l.proto, l.port) == key);
+            remove_listener(srv, key, configured)?;
+            file.listeners
+                .retain(|l| (l.bind_ip, l.proto, l.port) != key);
+            Ok(())
         }
         Msg::SetRoute {
             bind_ip,
@@ -3233,7 +3310,7 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
             // Compared against the new target so re-pointing a route at the
             // client already serving it does not cut its traffic.
             let prev = srv.serving_client_id(key);
-            srv.routes.lock().unwrap().insert(
+            srv.routes.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 key,
                 Route {
                     client_id: client_id.clone(),
@@ -3243,6 +3320,13 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
             if prev.as_deref() != Some(client_id.as_str()) {
                 cut_established(srv, key);
             }
+            file.routes.retain(|r| (r.bind_ip, r.proto, r.port) != key);
+            file.routes.push(config::CfgRoute {
+                bind_ip,
+                proto,
+                port,
+                client: client_id,
+            });
             Ok(())
         }
         Msg::ClearRoute {
@@ -3252,7 +3336,11 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
         } => {
             let key = (bind_ip, proto, port);
             let prev = srv.serving_client_id(key);
-            srv.routes.lock().unwrap().remove(&key);
+            srv.routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            file.routes.retain(|r| (r.bind_ip, r.proto, r.port) != key);
             // Clearing an explicit route can hand the key to the single-client
             // fallback; only a change in the resolved target cuts traffic.
             if prev != srv.serving_client_id(key) {
@@ -3260,28 +3348,35 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
             }
             Ok(())
         }
+        other => Err(errf!("unexpected mutation message: {other:?}")),
+    }
+}
+
+fn prepare_client_mutation(srv: &Server, req: Msg) -> Result<PreparedClients> {
+    let mut list = srv
+        .file_clients
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .unwrap_or(&srv.cli_clients)
+        .clone();
+    match req {
         Msg::AddClient { client_id, secret } => {
             let entry = srv.client_entry(&client_id, secret)?;
-            srv.update_clients("admin", &mut |list| {
-                if list.iter().any(|c| c.id == entry.id) {
-                    return Err(errf!("client `{}` already exists", entry.id));
-                }
-                list.push(entry.clone());
-                Ok(())
-            })
+            if list.iter().any(|c| c.id == entry.id) {
+                return Err(errf!("client `{}` already exists", entry.id));
+            }
+            list.push(entry);
         }
         Msg::SetClientSecret { client_id, secret } => {
             let entry = srv.client_entry(&client_id, secret)?;
-            srv.update_clients("admin", &mut |list| {
-                let held = list
-                    .iter_mut()
-                    .find(|c| c.id == entry.id)
-                    .ok_or_else(|| errf!("no client `{}`", entry.id))?;
-                held.secret = entry.secret.clone();
-                Ok(())
-            })
+            let held = list
+                .iter_mut()
+                .find(|c| c.id == entry.id)
+                .ok_or_else(|| errf!("no client `{}`", entry.id))?;
+            held.secret = entry.secret;
         }
-        Msg::RemoveClient { client_id } => srv.update_clients("admin", &mut |list| {
+        Msg::RemoveClient { client_id } => {
             let at = list
                 .iter()
                 .position(|c| c.id == client_id)
@@ -3292,21 +3387,42 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
                 ));
             }
             list.remove(at);
-            Ok(())
-        }),
-        other => Err(errf!("unexpected mutation message: {other:?}")),
+        }
+        other => return Err(errf!("unexpected mutation message: {other:?}")),
     }
+    srv.prepare_clients(Some(list))
 }
 
 /// Persist after an applied mutation and map the outcome to an admin `(ok, msg)`.
 /// A runtime-only node never writes, so this is `(true, "")` there too.
-async fn save_after_mutation(srv: &Server, state: &ConfigState) -> (bool, String) {
-    match srv.persist_locked(state).await {
-        Ok(()) => (true, String::new()),
-        Err(e) => (
-            false,
-            format!("server {} rejected config save: {e}", srv.server_id),
-        ),
+async fn save_after_mutation(
+    srv: &Server,
+    state: &mut ConfigState,
+    mut next_server: config::ServerConfig,
+    clients: Option<PreparedClients>,
+) -> (bool, String) {
+    if let Some(prepared) = &clients {
+        next_server.clients = prepared.entries.clone().unwrap_or_default();
+    }
+    match srv.persist_locked(state, next_server).await {
+        Ok(()) => {
+            if let Some(prepared) = clients {
+                srv.install_clients("admin", prepared);
+            }
+            (true, String::new())
+        }
+        Err(e) => {
+            let mut message = format!("server {} rejected config save: {e}", srv.server_id);
+            // Keep the save lock until the winning file has revoked any live sessions.
+            match timeout(Duration::from_secs(1), srv.reconcile_locked(state, None)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    message.push_str(&format!(". Reload failed: {}", config_error(error)))
+                }
+                Err(_) => message.push_str(". Reload timed out"),
+            }
+            (false, message)
+        }
     }
 }
 
@@ -3333,7 +3449,12 @@ async fn bind_listener(
     cli_locked: bool,
 ) -> Result<()> {
     let key = (bind_ip, proto, port);
-    if srv.listeners.lock().unwrap().contains_key(&key) {
+    if srv
+        .listeners
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+    {
         return Err(errf!(
             "listener {bind_ip} {} {port} already exists",
             proto_name(proto)
@@ -3379,16 +3500,19 @@ fn start_listener(
 
     match bound {
         Bound::Tcp(l) => {
-            srv.listeners.lock().unwrap().insert(
-                key,
-                ListenerHandle {
-                    cancel: cancel.clone(),
-                    bridges: bridges.clone(),
-                    flush,
-                    source,
-                    cli_locked,
-                },
-            );
+            srv.listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    key,
+                    ListenerHandle {
+                        cancel: cancel.clone(),
+                        bridges: bridges.clone(),
+                        flush,
+                        source,
+                        cli_locked,
+                    },
+                );
             srv.tasks
                 .spawn(tcp_listener(srv.clone(), l, bind_ip, port, cancel, bridges));
         }
@@ -3402,16 +3526,19 @@ fn start_listener(
                 errf!("cannot record local addresses on {bind_ip}:{port}: {e}")
             })?;
             crate::kcp::fit_datagrams(&socket);
-            srv.listeners.lock().unwrap().insert(
-                key,
-                ListenerHandle {
-                    cancel: cancel.clone(),
-                    bridges,
-                    flush: flush.clone(),
-                    source,
-                    cli_locked,
-                },
-            );
+            srv.listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    key,
+                    ListenerHandle {
+                        cancel: cancel.clone(),
+                        bridges,
+                        flush: flush.clone(),
+                        source,
+                        cli_locked,
+                    },
+                );
             srv.tasks.spawn(udp_listener(
                 srv.clone(),
                 socket,
@@ -3437,13 +3564,13 @@ fn cut_established(srv: &Server, key: RouteKey) {
     let handles = srv
         .listeners
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .map(|h| (h.bridges.clone(), h.flush.clone()));
     let Some((bridges, flush)) = handles else {
         return;
     };
-    for bridge in bridges.lock().unwrap().drain(..) {
+    for bridge in bridges.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         bridge.abort();
     }
     flush.notify_one();
@@ -3458,25 +3585,40 @@ fn cut_established(srv: &Server, key: RouteKey) {
 /// bridges it spawned. Cancelling the loop releases the bound socket so the port
 /// stops accepting; for UDP the loop also drops its per-source sessions map, which
 /// closes every inbound channel and tears down active UDP sources.
-fn remove_listener(srv: &Server, key: RouteKey) -> Result<()> {
-    let handle = srv.listeners.lock().unwrap().remove(&key);
+fn remove_listener(srv: &Server, key: RouteKey, configured: bool) -> Result<()> {
+    let (bind_ip, proto, port) = key;
+    let mut listeners = srv.listeners.lock().unwrap_or_else(|e| e.into_inner());
+    if srv.cli_listeners.contains(&key)
+        || listeners
+            .get(&key)
+            .is_some_and(|h| h.cli_locked || h.source == Source::Cli)
+    {
+        return Err(errf!(
+            "listener {bind_ip} {} {port} is controlled by CLI args",
+            proto_name(proto)
+        ));
+    }
+    let handle = listeners.remove(&key);
+    drop(listeners);
     match handle {
         Some(h) => {
             h.cancel.notify_one();
-            for bridge in h.bridges.lock().unwrap().drain(..) {
+            for bridge in h
+                .bridges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+            {
                 bridge.abort();
             }
-            let (bind_ip, proto, port) = key;
             crate::elog!("listener removed: {bind_ip} {} {port}", proto_name(proto));
             Ok(())
         }
-        None => {
-            let (bind_ip, proto, port) = key;
-            Err(errf!(
-                "no such listener {bind_ip} {} {port}",
-                proto_name(proto)
-            ))
-        }
+        None if configured => Ok(()),
+        None => Err(errf!(
+            "no such listener {bind_ip} {} {port}",
+            proto_name(proto)
+        )),
     }
 }
 
@@ -4426,7 +4568,7 @@ mod tests {
         }
     }
 
-    // Process signals, file leases and descriptor counts must be isolated from
+    // Process signals, save hooks and descriptor counts must be isolated from
     // the other libtest workers.
     #[cfg(target_os = "linux")]
     fn isolated() -> bool {
@@ -4442,6 +4584,42 @@ mod tests {
             .unwrap();
         assert!(status.success(), "{status}");
         false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_server_keeps_log_until_tasks_drop() {
+        if std::env::var_os("ZERONAT_TEST_LOG_CANCEL").is_none() {
+            let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+            let file = std::fs::File::create_new(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("ZERONAT_TEST_LOG_CANCEL", "1")
+                .stderr(file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+
+        let server = boot(test_settings(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let log = Arc::downgrade(&server._log);
+        let task = server.srv.tasks.track(std::future::pending());
+        tokio::select! {
+            biased;
+            result = server.serve() => panic!("unexpected exit: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(log.upgrade().is_some());
+        timeout(Duration::from_secs(2), async {
+            assert!(task.await.unwrap_err().is_cancelled());
+            while log.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -4536,6 +4714,7 @@ mod tests {
             serving.await.unwrap().unwrap_err().to_string(),
             "device lost"
         );
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -4707,6 +4886,7 @@ mod tests {
             assert_eq!(fd_count(), fds);
             assert_eq!(runtime.num_alive_tasks(), tasks);
         }
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -4750,7 +4930,7 @@ mod tests {
             })
             .await
             .unwrap();
-            saved.send(Ok(())).unwrap();
+            assert!(saved.send(Ok(Default::default())).is_ok());
         });
         let start = Instant::now();
         timeout(Duration::from_secs(3), srv.shutdown())
@@ -4809,6 +4989,10 @@ mod tests {
     async fn blocked_config_reload_releases_sockets_on_shutdown() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
+        // A concurrent fork can retain a copy of the control sockets until exec.
+        if !isolated() {
+            return;
+        }
         for startup in [true, false] {
             let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
             std::fs::create_dir(&dir).unwrap();
@@ -4866,33 +5050,49 @@ mod tests {
         }
     }
 
-    // A read lease blocks the writer's open of the next temporary file.
     #[cfg(target_os = "linux")]
-    fn hold_save(tmp: &std::path::Path) -> std::fs::File {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::signal(libc::SIGIO, libc::SIG_IGN);
-        }
-        std::fs::write(tmp, []).unwrap();
-        let lease = std::fs::File::open(tmp).unwrap();
-        assert_eq!(
-            unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) },
-            0
-        );
-        lease
+    fn hold_save() -> (std::sync::mpsc::Sender<()>, oneshot::Receiver<()>) {
+        let (ready, waiting) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        *config::codec::BEFORE_LOCK.lock().unwrap() = Some(Box::new(move || {
+            ready.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        (release, waiting)
     }
 
     #[cfg(target_os = "linux")]
-    async fn wait_for_writer(lease: &std::fs::File) {
-        use std::os::fd::AsRawFd;
-        // F_GETLEASE reports the pending break before the open can complete.
-        timeout(Duration::from_secs(2), async {
-            while unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_GETLEASE) } != libc::F_UNLCK {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+    #[tokio::test]
+    async fn interrupted_first_save_never_truncates_live_hard_link() {
+        use std::fs;
+        if !isolated() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let original = "[server]\nid = \"original\"\n";
+        fs::write(&path, original).unwrap();
+        let mut settings = test_settings(Ipv4Addr::LOCALHOST, 0);
+        settings.config_path = Some(path.clone());
+        let srv = boot(settings).unwrap().srv;
+        for (seq, cancel) in [(0, true), (2, false)] {
+            let collision = dir.join(format!(".server.toml.{}.{seq}.tmp", std::process::id()));
+            fs::hard_link(&path, &collision).unwrap();
+            srv.save_aborted.store(cancel, Ordering::Release);
+            let (ok, reason) = apply_mutation(&srv, add_other()).await;
+            assert_eq!(fs::read_to_string(&collision).unwrap(), original);
+            assert_eq!(ok, !cancel, "{reason}");
+            if cancel {
+                assert!(reason.contains("cancelled"));
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            } else {
+                assert_eq!(config::load(&path).unwrap().clients[0].id, "other");
             }
-        })
-        .await
-        .unwrap();
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+            fs::remove_file(collision).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -4958,9 +5158,12 @@ mod tests {
 
         for (seq, stall) in [(1, false), (2, true)] {
             let tmp = dir.join(format!(".server.toml.{}.{seq}.tmp", std::process::id()));
-            let lease = hold_save(&tmp);
+            let (release, waiting) = hold_save();
             let server = boot(load()).unwrap();
             let addr = server.tcp_control.local_addr().unwrap().to_string();
+            let tcp = server.tcp_control.local_addr().unwrap();
+            let udp = server.udp_control.local_addr().unwrap();
+            let weak = Arc::downgrade(&server.srv);
             let mut shutdown = server.srv.tasks.subscribe();
             let serving = crate::spawn(server.serve());
             let rotate = Msg::SetClientSecret {
@@ -4969,8 +5172,39 @@ mod tests {
             };
             let request =
                 crate::spawn(async move { crate::admin::mutate(&addr, &psk, rotate).await });
-            wait_for_writer(&lease).await;
+            timeout(Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(!request.is_finished());
+            // A conflicting open of the sibling lock blocks in the kernel,
+            // before the worker can reach its cancellable flock loop.
+            let mut release = Some(release);
+            let lease = if stall {
+                use std::os::fd::AsRawFd;
+                let lock = fs::File::options()
+                    .write(true)
+                    .open(config::lock_path(&path))
+                    .unwrap();
+                let fd = lock.as_raw_fd();
+                // SAFETY: lock owns fd. Suppress SIGIO to the test process.
+                unsafe {
+                    assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
+                    assert_eq!(libc::fcntl(fd, libc::F_SETOWN, 0), 0);
+                }
+                drop(release.take());
+                timeout(Duration::from_secs(1), async {
+                    // SAFETY: lock stays open until after the shutdown deadline.
+                    while unsafe { libc::fcntl(fd, libc::F_GETLEASE) } == libc::F_WRLCK {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                Some(lock)
+            } else {
+                None
+            };
             let start = Instant::now();
             assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
             if stall {
@@ -4983,9 +5217,16 @@ mod tests {
                     error.to_string(),
                     "config persistence timed out during shutdown"
                 );
-                assert!(start.elapsed() >= Duration::from_secs(2));
+                assert!(
+                    (Duration::from_secs(2)..=Duration::from_secs(12)).contains(&start.elapsed())
+                );
+                assert!(weak.upgrade().is_none());
+                drop(TcpListener::bind(tcp).await.unwrap());
+                drop(UdpSocket::bind(udp).await.unwrap());
+                assert!(tmp.exists());
                 assert_eq!(load().file_clients[0].secret, Some("05".repeat(32)));
                 let newer = boot(load()).unwrap();
+                drop(lease);
                 assert!(
                     apply_mutation(
                         &newer.srv,
@@ -4998,7 +5239,6 @@ mod tests {
                     .0
                 );
                 let committed = fs::read(&path).unwrap();
-                drop(lease);
                 timeout(Duration::from_secs(1), async {
                     while tmp.exists() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5013,7 +5253,7 @@ mod tests {
                     .unwrap();
                 assert!(*shutdown.borrow());
                 assert!(!serving.is_finished());
-                drop(lease);
+                drop(release);
                 timeout(Duration::from_millis(500), serving)
                     .await
                     .unwrap()
@@ -5244,6 +5484,7 @@ exec ebtables "$@"
                 assert_eq!(std::fs::read(&path).unwrap(), fixed.as_bytes());
             }
         }
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -5412,6 +5653,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
             relay_legs: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
+            cli_listeners: Vec::new(),
             handshakes: Arc::new(Semaphore::new(MAX_INFLIGHT_HANDSHAKES)),
             config_path: None,
             file_clients: Mutex::new(None),
@@ -5486,8 +5728,9 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
     ) -> impl Future<Output = (bool, String)> + '_ {
         let mut state = srv.save_lock.lock().await;
         srv.reconcile_locked(&mut state, None).await.unwrap();
-        apply_sync_mutation(srv, request).unwrap();
-        async move { save_after_mutation(srv, &state).await }
+        let clients = prepare_client_mutation(srv, request).unwrap();
+        let next_server = state.server.clone();
+        async move { save_after_mutation(srv, &mut state, next_server, Some(clients)).await }
     }
 
     #[cfg(target_os = "linux")]
@@ -5547,15 +5790,19 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
                 let (sw, reader) = bridge::TapSwitch::detached_raw(packet, pool, rx, fatal);
                 Arc::get_mut(&mut srv).unwrap().switch = Some(sw.clone());
                 let reader = crate::spawn(reader);
-                apply_sync_mutation(&srv, add()).unwrap();
+                assert!(apply_mutation(&srv, add()).await.0);
                 let (_, stale, (_, w)) = handshake(&srv, &psk).await;
-                apply_sync_mutation(&srv, change(remove)).unwrap();
+                assert!(apply_mutation(&srv, change(remove)).await.0);
                 assert!(matches!(
                     register_client(&srv, &stale, ActiveTransport::Tcp, None, w).unwrap(),
                     Admit::Refused(_)
                 ));
                 assert!(srv.clients.lock().unwrap().is_empty());
-                apply_sync_mutation(&srv, if remove { add() } else { reset() }).unwrap();
+                assert!(
+                    apply_mutation(&srv, if remove { add() } else { reset() })
+                        .await
+                        .0
+                );
 
                 for active in [false, true] {
                     let ((mut cr, mut cw), auth, (r, w)) = handshake(&srv, &psk).await;
@@ -5595,7 +5842,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
                     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
                     let sess = crate::kcp::session(socket, peer, 1);
                     if !active {
-                        apply_sync_mutation(&srv, change(remove)).unwrap();
+                        assert!(apply_mutation(&srv, change(remove)).await.0);
                         assert!(
                             attach_bridge_stream(&srv, &auth, cap, ActiveTransport::Tcp, None)
                                 .unwrap()
@@ -5612,7 +5859,11 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
                         )
                         .await;
                         assert!(sw.ports_snapshot().is_empty());
-                        apply_sync_mutation(&srv, if remove { add() } else { reset() }).unwrap();
+                        assert!(
+                            apply_mutation(&srv, if remove { add() } else { reset() })
+                                .await
+                                .0
+                        );
                         assert!(
                             attach_bridge_stream(&srv, &auth, cap, ActiveTransport::Tcp, None)
                                 .unwrap()
@@ -5690,7 +5941,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
                                 .unwrap()
                                 .is_none()
                         );
-                        apply_sync_mutation(&srv, change(remove)).unwrap();
+                        assert!(apply_mutation(&srv, change(remove)).await.0);
                         if !remove {
                             shutdown.send_replace(true);
                         }
@@ -5735,6 +5986,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
             config::load(&path).unwrap().clients[0].secret,
             Some("02".repeat(32))
         );
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -5951,6 +6203,641 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         }
     }
 
+    fn add_other() -> Msg {
+        Msg::AddClient {
+            client_id: "other".into(),
+            secret: Some([4; 32]),
+        }
+    }
+
+    async fn retry_listener_change(add: bool) {
+        let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        let bind_ip = Ipv4Addr::LOCALHOST;
+        let proto = Proto::Tcp;
+        let port = TcpListener::bind((bind_ip, 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let listener = config::CfgListener {
+            bind_ip,
+            proto,
+            port,
+        };
+        let key = (bind_ip, proto, port);
+        let change = || {
+            if add {
+                Msg::AddListener {
+                    bind_ip,
+                    proto,
+                    port,
+                }
+            } else {
+                Msg::RemoveListener {
+                    bind_ip,
+                    proto,
+                    port,
+                }
+            }
+        };
+        let initial = config::ServerConfig {
+            listeners: if add { vec![] } else { vec![listener.clone()] },
+            ..Default::default()
+        };
+        std::fs::write(&path, config::serialize(&initial)).unwrap();
+        let load = || {
+            let mut settings = test_settings(bind_ip, 0);
+            settings.config_path = Some(path.clone());
+            for l in config::load(&path).unwrap().listeners {
+                settings.listeners.push(ListenerSpec {
+                    bind_ip: l.bind_ip,
+                    proto: l.proto,
+                    port: l.port,
+                    source: Source::File,
+                    cli_locked: false,
+                });
+            }
+            settings
+        };
+        let mut pinned = load();
+        pinned.listeners = vec![ListenerSpec {
+            bind_ip,
+            proto,
+            port,
+            source: Source::File,
+            cli_locked: true,
+        }];
+        let srv = boot(pinned).unwrap().srv;
+        // Even an unbound pin must not turn into a file-only mutation.
+        assert!(!apply_mutation(&srv, change()).await.0);
+        assert_eq!(config::load(&path).unwrap(), initial);
+        spawn_listener(&srv, bind_ip, proto, port, Source::Cli, true)
+            .await
+            .unwrap();
+        let (ok, reason) = apply_mutation(&srv, change()).await;
+        assert!(
+            !ok && reason.contains(if add { "already exists" } else { "CLI args" }),
+            "{reason}"
+        );
+        assert!(srv.listeners.lock().unwrap()[&key].cli_locked);
+        assert_eq!(config::load(&path).unwrap(), initial);
+        srv.tasks.stop();
+        srv.tasks.wait().await;
+
+        for restart in [false, true] {
+            let server = boot(load()).unwrap();
+            let srv = server.srv.clone();
+            let (stop, stopped) = oneshot::channel();
+            let serving = crate::spawn(server.serve_with(Ok(Box::pin(async move {
+                let _ = stopped.await;
+            }))));
+            timeout(Duration::from_secs(2), srv.ready.notified())
+                .await
+                .unwrap();
+            let live = || srv.listeners.lock().unwrap().contains_key(&key);
+            assert_eq!(live(), add == restart);
+            if !restart {
+                srv.save_aborted.store(true, Ordering::Release);
+                let (ok, reason) = apply_mutation(&srv, change()).await;
+                assert!(!ok && reason.contains("cancelled"), "{reason}");
+                assert_eq!(live(), add);
+                assert_eq!(config::load(&path).unwrap(), initial);
+                srv.save_aborted.store(false, Ordering::Release);
+                let (ok, reason) = apply_mutation(&srv, change()).await;
+                assert!(ok, "{reason}");
+            }
+            assert_eq!(
+                config::load(&path).unwrap().listeners.contains(&listener),
+                add
+            );
+            let (ok, reason) = apply_mutation(&srv, change()).await;
+            assert!(
+                !ok && reason.contains(if add {
+                    "already exists"
+                } else {
+                    "no such listener"
+                }),
+                "{reason}"
+            );
+            stop.send(()).unwrap();
+            serving.await.unwrap().unwrap();
+        }
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_listener_retry_persists_after_failed_save() {
+        retry_listener_change(true).await;
+    }
+
+    #[tokio::test]
+    async fn remove_listener_retry_persists_after_failed_save() {
+        retry_listener_change(false).await;
+    }
+
+    #[tokio::test]
+    async fn credential_save_preserves_external_forwarding_edits() {
+        let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        let mut settings = test_settings(Ipv4Addr::LOCALHOST, 0);
+        settings.config_path = Some(path.clone());
+        let srv = boot(settings).unwrap().srv;
+        let external = "[[listeners]]\nbind_ip = \"127.0.0.1\"\nproto = \"tcp\"\nport = 8022\n\
+                        [[routes]]\nbind_ip = \"127.0.0.1\"\nproto = \"tcp\"\nport = 8022\nclient = \"other\"\n";
+        std::fs::write(&path, external).unwrap();
+        let file = config::load(&path).unwrap();
+        let (ok, reason) = apply_mutation(&srv, add_other()).await;
+        assert!(ok, "{reason}");
+        let saved = config::load(&path).unwrap();
+        assert_eq!(saved.listeners, file.listeners);
+        assert_eq!(saved.routes, file.routes);
+        assert_eq!(saved.clients.len(), 1);
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_save_preserves_listener_that_failed_to_bind() {
+        let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        let local = Ipv4Addr::LOCALHOST;
+        let held = TcpListener::bind((local, 0)).await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut settings = test_settings(local, 0);
+        settings.config_path = Some(path.clone());
+        settings.listeners.push(ListenerSpec {
+            bind_ip: local,
+            proto: Proto::Tcp,
+            port,
+            source: Source::File,
+            cli_locked: false,
+        });
+        let listener = config::CfgListener {
+            bind_ip: local,
+            proto: Proto::Tcp,
+            port,
+        };
+        let text = config::serialize(&config::ServerConfig {
+            listeners: vec![listener.clone()],
+            ..Default::default()
+        });
+        std::fs::write(&path, text).unwrap();
+        let server = boot(settings).unwrap();
+        let srv = server.srv.clone();
+        let (stop, stopped) = oneshot::channel();
+        let serving = crate::spawn(server.serve_with(Ok(Box::pin(async move {
+            let _ = stopped.await;
+        }))));
+        timeout(Duration::from_secs(2), srv.ready.notified())
+            .await
+            .unwrap();
+        assert!(srv.listeners.lock().unwrap().is_empty());
+        let (ok, reason) = apply_mutation(&srv, add_other()).await;
+        assert!(ok, "{reason}");
+        assert_eq!(config::load(&path).unwrap().listeners, [listener]);
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn raw_mode_rejects_credential_save_with_file_forwarding() {
+        let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        let mut srv = test_server();
+        Arc::get_mut(&mut srv).unwrap().config_path = Some(path.clone());
+        let (_stop, _peer) = install_raw_switch(&mut srv);
+        for text in [
+            "[[listeners]]\nbind_ip = \"127.0.0.1\"\nproto = \"tcp\"\nport = 8022\n",
+            "[[routes]]\nbind_ip = \"127.0.0.1\"\nproto = \"udp\"\nport = 8022\nclient = \"other\"\n",
+            "[server]\nexit = true\n",
+            "[server]\nexit_iface = \"wan0\"\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let (ok, reason) = apply_mutation(&srv, add_other()).await;
+            assert!(!ok && reason.contains("raw mode"), "{reason}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert!(srv.client_credentials().is_empty());
+        }
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn external_revocation_wins_during_stalled_admin_save() {
+        concurrent_revocation(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn in_place_revocation_with_preserved_metadata_wins_during_save() {
+        concurrent_revocation(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn concurrent_revocation(in_place: bool) {
+        use std::fs;
+        if !isolated() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let (release, waiting) = hold_save();
+        let lock = fs::File::create_new(config::lock_path(&path)).unwrap();
+        let secret = crate::secret::encode([2; 32]);
+        let psk = crate::noise::derive_psk(&secret);
+        fs::write(
+            &path,
+            format!("[[clients]]\nid = \"station\"\nsecret = \"{secret}\"\n"),
+        )
+        .unwrap();
+        let start = || {
+            let mut settings = test_settings(Ipv4Addr::LOCALHOST, 0);
+            settings.admin_secret = Some("03".repeat(32));
+            settings.config_path = Some(path.clone());
+            settings.file_clients = config::load(&path).unwrap().clients;
+            boot(settings).unwrap()
+        };
+        let server = start();
+        let addr = server.tcp_control.local_addr().unwrap().to_string();
+        let srv = server.srv.clone();
+        let admin = srv.admin_psk.unwrap();
+        let serving = crate::spawn(server.serve());
+        let (_r, _w, session, ack) =
+            hello_with_psk(&srv, "station", "127.0.0.1:9000".parse().unwrap(), psk).await;
+        assert!(matches!(ack, Msg::ClientHelloAck { .. }));
+        let request =
+            crate::spawn(async move { crate::admin::mutate(&addr, &admin, add_other()).await });
+        timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        lock.lock().unwrap();
+        let (busy, blocked) = oneshot::channel();
+        *config::codec::LOCK_BUSY.lock().unwrap() = Some(busy);
+        drop(release);
+        timeout(Duration::from_secs(1), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!request.is_finished());
+        let original = fs::read(&path).unwrap();
+        if in_place {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let before = file.metadata().unwrap();
+            let modified = before.modified().unwrap();
+            let mut edit = vec![b' '; original.len()];
+            edit[..9].copy_from_slice(b"[server]\n");
+            fs::write(&path, edit).unwrap();
+            file.set_modified(modified).unwrap();
+            file.sync_all().unwrap();
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!(before.ino(), after.ino());
+            assert_eq!(before.len(), after.len());
+            assert_eq!(modified, after.modified().unwrap());
+        } else {
+            let replacement = dir.join("new");
+            fs::write(&replacement, "[server]\n").unwrap();
+            fs::rename(replacement, &path).unwrap();
+        }
+        let edited = fs::read(&path).unwrap();
+        assert_ne!(original, edited);
+        assert!(!request.is_finished());
+        drop(lock);
+        let (ok, reason) = timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!ok && reason.contains("conflict"), "{reason}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read(&path).unwrap(), edited);
+        assert!(srv.client_credentials().is_empty());
+        timeout(Duration::from_secs(1), session)
+            .await
+            .unwrap()
+            .unwrap();
+        for server in [&srv, &start().srv] {
+            let (a, b) = tokio::io::duplex(8192);
+            let table = server.client_credentials();
+            let (client, remote) = tokio::join!(
+                crate::noise::client_handshake_remote(a, &psk, crate::noise::AuthRole::Client),
+                server_handshake_remote(b, &table, None)
+            );
+            assert!(remote.is_err() && client.is_err());
+        }
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        serving.await.unwrap().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_save_releases_temp_while_writer_holds_lock() {
+        use std::fs;
+        if !isolated() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        config::save_atomic(&path, "[server]\n").unwrap();
+        let lock = fs::File::options()
+            .write(true)
+            .open(config::lock_path(&path))
+            .unwrap();
+        let (release, waiting) = hold_save();
+        let (busy, blocked) = oneshot::channel();
+        *config::codec::LOCK_BUSY.lock().unwrap() = Some(busy);
+        let mut settings = test_settings(Ipv4Addr::LOCALHOST, 0);
+        settings.config_path = Some(path.clone());
+        let srv = boot(settings).unwrap().srv;
+        let aborted = srv.save_aborted.clone();
+        let request = crate::spawn(async move { apply_mutation(&srv, add_other()).await });
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        lock.lock().unwrap();
+        drop(release);
+        timeout(Duration::from_secs(1), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        aborted.store(true, Ordering::Release);
+        let (ok, reason) = timeout(Duration::from_secs(1), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ok && reason.contains("cancelled"), "{reason}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[server]\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn abort_before_rename_preserves_original_credentials() {
+        use std::fs;
+        if !isolated() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let secret = crate::secret::encode([2; 32]);
+        let original = format!("[[clients]]\nid = \"station\"\nsecret = \"{secret}\"\n");
+        fs::write(&path, &original).unwrap();
+        let start = || {
+            let mut settings = test_settings(Ipv4Addr::LOCALHOST, 0);
+            settings.config_path = Some(path.clone());
+            settings.file_clients = config::load(&path).unwrap().clients;
+            boot(settings).unwrap().srv
+        };
+        let srv = start();
+        let aborted = srv.save_aborted.clone();
+        let live = path.clone();
+        let before = original.clone();
+        *config::codec::BEFORE_RENAME.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(fs::read_to_string(live).unwrap(), before);
+            aborted.store(true, Ordering::Release);
+        }));
+        let (ok, reason) = apply_mutation(&srv, add_other()).await;
+        assert!(!ok && reason.contains("cancelled"), "{reason}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let selector = crate::noise::client_selector(&crate::noise::derive_psk(&secret));
+        for server in [srv, start()] {
+            let table = server.client_credentials();
+            assert_eq!(table.len(), 1);
+            assert!(table.contains_key(&selector));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_and_admin_wait_for_in_place_writer() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let config_text = |key| {
+            let secret = crate::secret::encode([key; 32]);
+            format!("[[clients]]\nid = \"station\"\nsecret = \"{secret}\"\n")
+        };
+        config::save_atomic(&path, &config_text(3)).unwrap();
+        let mut settings = cli_settings();
+        settings.config_path = Some(path.clone());
+        let srv = boot(settings).unwrap().srv;
+        srv.reload_clients(None).await.unwrap();
+        let confirmed = srv.client_credentials();
+        let watcher = crate::spawn(watch_clients(srv.clone(), FileWatch::new(&path)));
+        let lock = fs::File::open(config::lock_path(&path)).unwrap();
+        lock.lock().unwrap();
+        fs::write(&path, []).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while srv.save_lock.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let request = apply_mutation(&srv, add_other());
+        tokio::pin!(request);
+        assert!(timeout(Duration::from_millis(100), &mut request)
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&confirmed, &srv.client_credentials()));
+        fs::write(&path, config_text(5)).unwrap();
+        drop(lock);
+        let (ok, reason) = timeout(Duration::from_secs(2), request).await.unwrap();
+        assert!(ok, "{reason}");
+        let table = srv.client_credentials();
+        assert_eq!(table.len(), 2);
+        assert!(
+            ClientAuth::new("station", &crate::noise::derive_psk(&"05".repeat(32))).matches(&table)
+        );
+        srv.stop();
+        watcher.await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_config_waits_for_lock_and_cancels_on_shutdown() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid takes no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        fs::write(&path, "[server]\nid = \"readonly\"\n").unwrap();
+        let mut srv = test_server();
+        Arc::get_mut(&mut srv).unwrap().config_path = Some(path.clone());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        srv.reload_clients(None).await.unwrap();
+        assert_eq!(
+            srv.save_lock.lock().await.server.id.as_deref(),
+            Some("readonly")
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = fs::File::create_new(config::lock_path(&path)).unwrap();
+        lock.set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        lock.lock().unwrap();
+        let read = srv.reload_clients(None);
+        tokio::pin!(read);
+        assert!(timeout(Duration::from_millis(100), &mut read)
+            .await
+            .is_err());
+        srv.stop();
+        assert!(timeout(Duration::from_millis(500), read)
+            .await
+            .unwrap()
+            .is_err());
+        let mut state = srv.save_lock.lock().await;
+        let result = timeout(Duration::from_millis(500), state.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err((LoadError::Unreadable(_), _))));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn polling_reloads_rotation_with_preserved_metadata() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let text = |key| {
+            format!(
+                "[[clients]]\nid = \"station\"\nsecret = \"{}\"\n",
+                crate::secret::encode([key; 32])
+            )
+        };
+        fs::write(&path, text(2)).unwrap();
+        let mut srv = test_server();
+        Arc::get_mut(&mut srv).unwrap().config_path = Some(path.clone());
+        srv.reload_clients(None).await.unwrap();
+        let mut watch = FileWatch::new(&path);
+        watch.force_polling();
+        let watcher = crate::spawn(watch_clients(srv.clone(), watch));
+        let file = fs::File::open(&path).unwrap();
+        let old = file.metadata().unwrap();
+        fs::write(&path, text(3)).unwrap();
+        file.set_modified(old.modified().unwrap()).unwrap();
+        let new = fs::metadata(&path).unwrap();
+        assert_eq!(old.ino(), new.ino());
+        assert_eq!(old.len(), new.len());
+        assert_eq!(old.modified().unwrap(), new.modified().unwrap());
+        let rotated = ClientAuth::new("station", &crate::noise::derive_psk(&"03".repeat(32)));
+        timeout(Duration::from_secs(6), async {
+            while !rotated.matches(&srv.client_credentials()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(srv.client_credentials().len(), 1);
+        srv.stop();
+        watcher.await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sibling_writes_do_not_delay_revocation() {
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let mut srv = test_server();
+        Arc::get_mut(&mut srv).unwrap().config_path = Some(path.clone());
+        std::fs::write(
+            &path,
+            format!(
+                "[[clients]]\nid = \"station\"\nsecret = \"{}\"\n",
+                crate::secret::encode([2; 32])
+            ),
+        )
+        .unwrap();
+        srv.reload_clients(None).await.unwrap();
+        assert_eq!(srv.client_credentials().len(), 1);
+        let watcher = crate::spawn(watch_clients(srv.clone(), FileWatch::new(&path)));
+        std::fs::write(&path, "[server]\n").unwrap();
+        timeout(Duration::from_millis(1250), async {
+            while !srv.client_credentials().is_empty() {
+                std::fs::write(dir.join("other"), []).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        watcher.abort();
+        assert!(watcher.await.unwrap_err().is_cancelled());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_startup_credential_retries_survive_restart() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid takes no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let rotate = || Msg::SetClientSecret {
+            client_id: "station".into(),
+            secret: Some([5; 32]),
+        };
+        for change in [add_other as fn() -> Msg, rotate, remove_station] {
+            let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("server.toml");
+            fs::write(&path, "[broken").unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let start = || {
+                let mut settings = cli_settings();
+                settings.cli_clients.push(config::CfgClient {
+                    id: "spare".into(),
+                    secret: Some(crate::secret::encode([3; 32])),
+                });
+                settings.config_path = Some(path.clone());
+                let startup = config::load_for_startup(&path).unwrap();
+                settings.file_clients = startup.file.clients;
+                settings.malformed_config = startup.malformed;
+                boot(settings).unwrap().srv
+            };
+            let srv = start();
+            let confirmed = srv.client_credentials();
+            let (ok, reason) = apply_mutation(&srv, change()).await;
+            assert!(!ok && reason.contains("Permission denied"), "{reason}");
+            assert!(srv.file_clients.lock().unwrap().is_none());
+            assert!(Arc::ptr_eq(&confirmed, &srv.client_credentials()));
+            assert_eq!(fs::read(&path).unwrap(), b"[broken");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let (ok, reason) = apply_mutation(&srv, change()).await;
+            assert!(ok, "{reason}");
+            let saved = srv.client_credentials();
+            assert!(*saved != *confirmed);
+            drop(srv);
+            assert!(*start().client_credentials() == *saved);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn config_rejects_last_client_removal_with_cli_fallback() {
         let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
@@ -5968,6 +6855,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[server]\n");
         srv.reload_clients(None).await.unwrap();
         assert!(auth.matches(&srv.client_credentials()));
+        std::fs::remove_file(config::lock_path(&path)).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
@@ -6064,7 +6952,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
             session_cancelled(&mut stop).await;
             let (tx, rx) = oneshot::channel();
             *admin.persistence.lock().await = Some(rx);
-            tx.send(Err("late save failed".into())).unwrap();
+            assert!(tx.send(Err("late save failed".into())).is_ok());
         });
         let error = srv.shutdown().await.unwrap_err();
         assert_eq!(error.to_string(), "late save failed");
@@ -6080,9 +6968,11 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         let server = boot(settings).unwrap();
         // The first requester has gone away, leaving a failed write to drain.
         let (tx, rx) = oneshot::channel();
-        let failure = config::save_atomic(&dir, "");
+        let failure =
+            config::codec::save_atomic_with_abort(&dir, "", &AtomicBool::new(false), None);
+        std::fs::remove_file(config::lock_path(&dir)).unwrap();
         assert!(failure.is_err());
-        tx.send(failure).unwrap();
+        assert!(tx.send(failure).is_ok());
         *server.srv.persistence.lock().await = Some(rx);
         let (ok, reason) = apply_mutation(
             &server.srv,
@@ -6108,7 +6998,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("server.toml");
-        let lease = hold_save(&dir.join(format!(".server.toml.{}.0.tmp", std::process::id())));
+        let (release, waiting) = hold_save();
         let mut srv = test_server();
         Arc::get_mut(&mut srv).unwrap().config_path = Some(path.clone());
         let watcher = crate::spawn(watch_clients(
@@ -6127,11 +7017,11 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         );
         tokio::pin!(first);
         tokio::select! {
-            result = &mut first => panic!("save returned before lease release: {result:?}"),
-            _ = wait_for_writer(&lease) => {}
+            result = &mut first => panic!("save returned before publication: {result:?}"),
+            result = timeout(Duration::from_secs(2), waiting) => result.unwrap().unwrap(),
         }
         assert!(srv.save_lock.try_lock().is_err());
-        drop(lease);
+        drop(release);
         timeout(Duration::from_secs(2), async {
             while !path.exists() {
                 tokio::task::yield_now().await;
@@ -6162,8 +7052,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         assert!(srv.client_credentials().is_empty());
         watcher.abort();
         assert!(watcher.await.unwrap_err().is_cancelled());
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // A peer that finishes the handshake then never sends its role frame must not

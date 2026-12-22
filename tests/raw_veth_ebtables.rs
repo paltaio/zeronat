@@ -712,6 +712,35 @@ fn test_interface_deletion_triggers_terminal_shutdown() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires root netns"]
+fn test_renamed_interface_stops_forwarding_and_shuts_down() -> Result<()> {
+    in_netns(async {
+        let lab = Lab::new()?;
+        let sockets = || fs::read_to_string("/proc/net/packet").map(|s| s.lines().count());
+        let before = sockets()?;
+        let mut server = lab.server_process(false).await?;
+        let (mut client, lease) = lab.establish("one").await?;
+        lab.exchange(&mut client, lease).await?;
+        installed(&chain_name(IFACE)?)?;
+        assert!(sockets()? > before);
+        netns_test::set_link_down(IFACE)?;
+        netns_test::ip(&["link", "set", IFACE, "name", "renamed0"])?;
+        netns_test::set_link_up("renamed0")?;
+        lab.wan
+            .get_ref()
+            .send_frame(&session(lease, AC, b"after rename"))?;
+        let _ = client.send(&session(AC, STATION, b"after rename")).await;
+        let status = server.wait(WAIT).await?;
+        assert_eq!(status.code(), Some(1));
+        assert!(timeout(WAIT, client.data.0.recv()).await?.is_err());
+        lab.assert_no_tx().await?;
+        assert_eq!(sockets()?, before);
+        netns_test::delete_link("renamed0")?;
+        check_cleanup()
+    })
+}
+
 struct Process(Child);
 
 impl Process {
@@ -753,9 +782,20 @@ impl Lab {
     }
 
     async fn start_server(&self, bin: &Path, clients: &[&str], timed: bool) -> Result<Process> {
+        self.start_with_stderr(bin, clients, timed, Stdio::null())
+            .await
+    }
+
+    async fn start_with_stderr(
+        &self,
+        bin: &Path,
+        clients: &[&str],
+        timed: bool,
+        stderr: Stdio,
+    ) -> Result<Process> {
         let mut command = Command::new(bin);
         command
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("ZERONAT_SEED", self.seed.to_hex())
@@ -804,6 +844,310 @@ impl Lab {
         assert!(start.elapsed() < NORMAL);
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires root netns"]
+fn test_full_and_closed_stderr_allow_ordered_shutdown() -> Result<()> {
+    use std::io::Write;
+    in_netns(async {
+        let lab = Lab::new()?;
+        for closed in [false, true] {
+            for timed in [false, true] {
+                let (reader, mut writer) = io::pipe()?;
+                let _reader = if closed {
+                    drop(reader);
+                    None
+                } else {
+                    // SAFETY: writer owns an open pipe descriptor.
+                    let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+                    assert!(size > 0);
+                    writer.write_all(&vec![0; size as usize])?;
+                    Some(reader)
+                };
+                let mut server = lab
+                    .start_with_stderr(
+                        Path::new(env!("CARGO_BIN_EXE_zeronat")),
+                        &["one"],
+                        timed,
+                        writer.into(),
+                    )
+                    .await?;
+                installed(&chain_name(IFACE)?)?;
+                if !timed {
+                    assert_eq!(unsafe { libc::kill(server.0.id() as _, libc::SIGTERM) }, 0);
+                }
+                assert!(server
+                    .wait(if timed { WAIT } else { NORMAL })
+                    .await?
+                    .success());
+                check_cleanup()?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires root netns"]
+fn test_stopped_file_writer_cannot_hold_firewall_or_sockets() -> Result<()> {
+    in_netns(async {
+        let lab = Lab::new()?;
+        let path = std::env::temp_dir().join(format!("zeronat-log-{}", std::process::id()));
+        let file = fs::File::create_new(&path)?;
+        fs::remove_file(path)?;
+        let mut server = lab
+            .start_with_stderr(
+                Path::new(env!("CARGO_BIN_EXE_zeronat")),
+                &["one"],
+                false,
+                file.try_clone()?.into(),
+            )
+            .await?;
+        installed(&chain_name(IFACE)?)?;
+        let pid = server.0.id();
+        let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
+        let writer: libc::pid_t = children.trim().parse()?;
+        assert!(writer > 1);
+        assert!(file.metadata()?.len() > 0);
+        // SAFETY: the only child after firewall installation is the file writer.
+        assert_eq!(unsafe { libc::kill(writer, libc::SIGSTOP) }, 0);
+        timeout(WAIT, async {
+            while !fs::read_to_string(format!("/proc/{writer}/status"))?
+                .lines()
+                .any(|line| line.starts_with("State:\tT"))
+            {
+                tokio::task::yield_now().await;
+            }
+            io::Result::Ok(())
+        })
+        .await??;
+        // SAFETY: server owns this child until wait completes.
+        assert_eq!(unsafe { libc::kill(pid as _, libc::SIGTERM) }, 0);
+        assert!(server.wait(NORMAL).await?.success());
+        assert!(!Path::new(&format!("/proc/{writer}")).exists());
+        drop(std::net::TcpListener::bind(("127.0.0.1", PORT))?);
+        drop(std::net::UdpSocket::bind(("127.0.0.1", PORT))?);
+        check_cleanup()
+    })
+}
+
+#[test]
+#[ignore = "requires root netns"]
+fn test_stalled_regular_stderr_allows_ordered_shutdown() -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    const LIMIT: u64 = 1 << 20;
+    in_netns(async {
+        if std::env::var_os("ZERONAT_STALL_STDERR").is_some() {
+            // Only this file starts at the size limit. Pipe writes by the
+            // firewall commands are unaffected. A write here stops the child.
+            extern "C" fn stall(_: libc::c_int) {
+                // SAFETY: raise is signal-safe and SIGSTOP cannot be caught.
+                unsafe { libc::raise(libc::SIGSTOP) };
+            }
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT as _,
+                rlim_max: LIMIT as _,
+            };
+            // SAFETY: this isolated child owns the limit and signal disposition.
+            unsafe {
+                assert_ne!(
+                    libc::signal(libc::SIGXFSZ, stall as *const () as _),
+                    libc::SIG_ERR
+                );
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+            let lab = Lab::new()?;
+            let _log = if std::env::var_os("ZERONAT_IGNORE_SIGCHLD").is_some() {
+                // Firewall commands need waitable children after logger startup.
+                // SAFETY: only this subprocess changes its signal disposition.
+                unsafe {
+                    let old = libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                    assert_ne!(old, libc::SIG_ERR);
+                    let log = zeronat::secret::diagnostic::server_log();
+                    assert_ne!(libc::signal(libc::SIGCHLD, old), libc::SIG_ERR);
+                    Some(log)
+                }
+            } else {
+                None
+            };
+            let server = lab.serve(true)?;
+            let (_client, _) = lab.establish("one").await?;
+            installed(&chain_name(IFACE)?)?;
+            zeronat::logging::write_stderr(format_args!("stalled log"));
+            timeout(NORMAL, server.finish(None)).await??;
+            return check_cleanup();
+        }
+
+        let path = std::env::temp_dir().join(format!("zeronat-stderr-{}", std::process::id()));
+        let mut file = fs::File::create_new(&path)?;
+        fs::remove_file(path)?;
+        file.seek(SeekFrom::Start(LIMIT))?;
+        for ignore in [false, true] {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "test_stalled_regular_stderr_allows_ordered_shutdown",
+                ])
+                .env("ZERONAT_STALL_STDERR", "1")
+                .stderr(file.try_clone()?);
+            if ignore {
+                command.env("ZERONAT_IGNORE_SIGCHLD", "1");
+            }
+            let mut child = Process(command.spawn()?);
+            assert!(child.wait(WAIT).await?.success());
+            assert_eq!(file.metadata()?.len(), 0);
+            check_cleanup()?;
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_interrupts_initial_config_fifo_read() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("zeronat-fifo-{}", std::process::id()));
+    let (mut server, _writer) = start_config_fifo(&path).await?;
+    let pid = server.0.id();
+    assert_eq!(fs::read_dir(format!("/proc/{pid}/task"))?.count(), 2);
+    assert_eq!(unsafe { libc::kill(pid as _, libc::SIGTERM) }, 0);
+    let status = server.wait(NORMAL).await;
+    fs::remove_file(zeronat::config::lock_path(&path))?;
+    fs::remove_file(path)?;
+    assert!(status?.success());
+    Ok(())
+}
+
+async fn start_config_fifo(path: &Path) -> Result<(Process, fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: name is a NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let server = Process(
+        Command::new(env!("CARGO_BIN_EXE_zeronat"))
+            .args(["server", "--workers", "1", "--config"])
+            .arg(path)
+            .spawn()?,
+    );
+    let writer = timeout(WAIT, async {
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+            {
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    sleep(Duration::from_millis(5)).await
+                }
+                result => return result,
+            }
+        }
+    })
+    .await??;
+    Ok((server, writer))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigint_interrupts_initial_config_shared_lock() -> Result<()> {
+    let dir = std::env::temp_dir().join(zeronat::secret::generate()?);
+    fs::create_dir(&dir)?;
+    let path = dir.join("server.toml");
+    let sibling = zeronat::config::lock_path(&path);
+    let lock = fs::File::create_new(&sibling)?;
+    lock.lock()?;
+    fs::write(&path, [])?;
+    let mut server = Process(
+        Command::new(env!("CARGO_BIN_EXE_zeronat"))
+            .args(["server", "--workers", "1", "--config"])
+            .arg(&path)
+            .spawn()?,
+    );
+    let pid = server.0.id();
+    timeout(WAIT, async {
+        loop {
+            if fs::read_dir(format!("/proc/{pid}/fd"))?
+                .flatten()
+                .any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path == sibling))
+            {
+                return io::Result::Ok(());
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    // SAFETY: the child holds the open sibling descriptor until cancelled.
+    assert_eq!(unsafe { libc::kill(pid as _, libc::SIGINT) }, 0);
+    assert!(server.wait(NORMAL).await?.success());
+    assert_eq!(fs::metadata(&path)?.len(), 0);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_interrupts_initial_config_regular_file_read() -> Result<()> {
+    interrupt_leased_startup(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_interrupts_malformed_config_lock_open() -> Result<()> {
+    interrupt_leased_startup(true).await
+}
+
+async fn interrupt_leased_startup(malformed: bool) -> Result<()> {
+    let dir = std::env::temp_dir().join(zeronat::secret::generate()?);
+    fs::create_dir(&dir)?;
+    let path = dir.join("server.toml");
+    let lease_path = if malformed {
+        dir.join("lease")
+    } else {
+        path.clone()
+    };
+    let file = fs::File::create_new(&lease_path)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: file owns fd. Disable SIGIO delivery to the test process.
+    unsafe {
+        assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETOWN, 0), 0);
+    }
+    let mut server = if malformed {
+        use std::io::Write;
+        // Pause the initial read after it has opened the shared lock. Only
+        // the quarantine pass opens the leased sibling.
+        let (server, mut writer) = start_config_fifo(&path).await?;
+        fs::rename(&lease_path, zeronat::config::lock_path(&path))?;
+        fs::remove_file(&path)?;
+        fs::write(&path, "[broken")?;
+        writer.write_all(b"[broken")?;
+        server
+    } else {
+        Process(
+            Command::new(env!("CARGO_BIN_EXE_zeronat"))
+                .args(["server", "--workers", "1", "--config"])
+                .arg(&path)
+                .spawn()?,
+        )
+    };
+    timeout(WAIT, async {
+        // SAFETY: the descriptor remains open until the child exits.
+        while unsafe { libc::fcntl(fd, libc::F_GETLEASE) } == libc::F_WRLCK {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let pid = server.0.id();
+    let threads = fs::read_dir(format!("/proc/{pid}/task"))?.count();
+    // SAFETY: pid identifies the child waiting for this lease.
+    assert_eq!(unsafe { libc::kill(pid as _, libc::SIGTERM) }, 0);
+    let status = server.wait(NORMAL).await;
+    if malformed {
+        assert_eq!(fs::read(&path)?, b"[broken");
+    }
+    drop(file);
+    fs::remove_dir_all(dir)?;
+    assert!(status?.success());
+    assert_eq!(threads, 2);
+    Ok(())
 }
 
 fn installed(chain: &str) -> Result<String> {
@@ -1002,13 +1346,32 @@ fn sha256(path: &Path) -> io::Result<String> {
 }
 
 fn check_digests(baseline: &str, workspace: &str, expected: Option<&str>) -> Result<()> {
-    if baseline == workspace {
+    let pin = expected.ok_or("set ZERONAT_BASELINE_ZNPPPOE_SHA256 to the baseline SHA-256")?;
+    if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("ZERONAT_BASELINE_ZNPPPOE_SHA256 must contain 64 hex digits".into());
+    }
+    if baseline.eq_ignore_ascii_case(workspace) {
         return Err("baseline and workspace znpppoe have identical contents".into());
     }
-    if expected.is_some_and(|pin| !baseline.eq_ignore_ascii_case(pin)) {
+    if !baseline.eq_ignore_ascii_case(pin) {
         return Err("baseline does not match ZERONAT_BASELINE_ZNPPPOE_SHA256".into());
     }
     Ok(())
+}
+
+#[test]
+fn baseline_requires_a_distinct_pinned_digest() {
+    let baseline = "ab".repeat(32);
+    let workspace = "cd".repeat(32);
+    let same_version_rebuild = "ef".repeat(32);
+    assert!(check_digests(&baseline, &workspace, None).is_err());
+    assert!(check_digests(&same_version_rebuild, &workspace, None).is_err());
+    assert!(check_digests(&baseline, &workspace, Some(&workspace)).is_err());
+    assert!(check_digests(&workspace, &workspace, Some(&workspace)).is_err());
+    for invalid in ["a".repeat(63), "g".repeat(64)] {
+        assert!(check_digests(&invalid, &workspace, Some(&invalid)).is_err());
+    }
+    check_digests(&baseline, &workspace, Some(&baseline.to_uppercase())).unwrap();
 }
 
 fn check_baseline(baseline: &Path, workspace: &Path) -> Result<()> {
@@ -1017,8 +1380,6 @@ fn check_baseline(baseline: &Path, workspace: &Path) -> Result<()> {
     let expected = std::env::var_os("ZERONAT_BASELINE_ZNPPPOE_SHA256");
     let pin = expected.as_ref().map(|v| v.to_string_lossy());
     check_digests(&digest, &current, pin.as_deref())?;
-    assert!(check_digests(&current, &current, None).is_err());
-    assert!(check_digests(&digest, &current, Some(&current)).is_err());
 
     let probe = |arg: &str| {
         Command::new("timeout")

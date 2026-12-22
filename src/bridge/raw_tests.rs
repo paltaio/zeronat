@@ -791,28 +791,29 @@ async fn forged_session_spoofed_codes_and_single_port_bypass_blocked() {
         .unwrap();
 }
 
-fn lock_filter(sw: &TapSwitch) {
-    let one = 1_i32;
-    // SAFETY: the switch holds the socket open and the option is a live integer.
-    assert_eq!(
-        unsafe {
-            libc::setsockopt(
-                sw.raw_fd().unwrap(),
-                libc::SOL_SOCKET,
-                libc::SO_LOCK_FILTER,
-                (&raw const one).cast(),
-                std::mem::size_of_val(&one) as _,
-            )
-        },
-        0
-    );
+#[tokio::test]
+async fn poisoned_ports_allow_close_and_handle_drop() {
+    let r = Rig::new().await;
+    let port = r.port(1);
+    let sw = r.sw.clone();
+    assert!(std::thread::spawn(move || {
+        let _ports = sw.ports.lock().unwrap();
+        panic!("poison ports");
+    })
+    .join()
+    .is_err());
+    r.sw.close();
+    timeout(Duration::from_secs(1), port.cancel.notified())
+        .await
+        .unwrap();
+    drop(port);
 }
 
 #[tokio::test]
 async fn filter_failure_alloc_and_eviction_fail_closed() {
     let r = Rig::new().await;
     let p = r.port(1);
-    lock_filter(&r.sw);
+    crate::tap::netns_test::lock_socket_filter(r.sw.raw_fd().unwrap()).unwrap();
     r.reject(&p, &padr(CLIENT)).await;
     r.reject(&p, &build_padi(CLIENT.into(), b"", None)).await;
     assert!(r.sw.macs_for(p.port_id).is_empty());
@@ -829,7 +830,7 @@ async fn filter_failure_alloc_and_eviction_fail_closed() {
         let reader = crate::spawn(r.sw.clone().read_loop());
         tokio::task::yield_now().await;
         let before = r.filter_calls();
-        lock_filter(&r.sw);
+        crate::tap::netns_test::lock_socket_filter(r.sw.raw_fd().unwrap()).unwrap();
         drop(a);
         assert_eq!(r.filter_calls(), before + 2);
         timeout(Duration::from_secs(1), reader)

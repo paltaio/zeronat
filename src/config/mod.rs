@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 
 use codec::{err, kv_bool, kv_num, kv_quoted, parse_tables, table, Grammar, Key, Record, TableDef};
-pub use codec::{quarantine, save_atomic, LoadError};
+pub use codec::{lock_path, quarantine, quarantine_if, save_atomic, LoadError};
 
 use crate::admin::order;
 use crate::proto::Proto;
@@ -294,20 +294,120 @@ pub fn load(path: &Path) -> std::result::Result<ServerConfig, LoadError> {
 pub fn load_for_recovery(
     path: &Path,
 ) -> std::result::Result<ServerConfig, (LoadError, Option<[u8; 32]>)> {
-    load_optional_for_recovery(path).map(Option::unwrap_or_default)
+    load_optional_for_recovery(path, &crate::server::startup_cancelled)
+        .map(|snapshot| snapshot.map(|(file, _)| file).unwrap_or_default())
+        .map_err(|(error, generation)| (error, generation.map(|g| g.digest)))
 }
 
-pub(crate) type FileRead = std::result::Result<Option<ServerConfig>, (LoadError, Option<[u8; 32]>)>;
+pub struct StartupConfig {
+    pub file: ServerConfig,
+    pub recovered: bool,
+    pub malformed: Option<[u8; 32]>,
+}
+
+/// Read and quarantine malformed input in the same cancellable worker.
+pub fn load_for_startup(path: &Path) -> Result<StartupConfig> {
+    read_startup(path).map_err(|e| errf!("read {}: {e}", path.display()))?
+}
+
+fn recover(path: &Path) -> Result<StartupConfig> {
+    let cancelled = crate::server::startup_cancelled;
+    let mut startup = StartupConfig {
+        file: ServerConfig::default(),
+        recovered: false,
+        malformed: None,
+    };
+    match load_for_recovery(path) {
+        Ok(file) => startup.file = file,
+        Err((LoadError::Malformed(e), Some(digest))) => {
+            startup.recovered = true;
+            let backup = codec::quarantine_unless_cancelled(
+                path,
+                |text| crate::hash::blake2s(&[text.as_bytes()]) == digest,
+                cancelled,
+            );
+            if let Some(backup) = backup {
+                crate::elog!(
+                    "config: {e}; moved aside to {}; starting from command-line settings and rewriting on the next change",
+                    backup.display()
+                );
+            } else {
+                startup.malformed = Some(digest);
+                crate::elog!(
+                    "config: {e}; could not set the file aside; using command-line settings until the next edit"
+                );
+            }
+        }
+        Err((LoadError::Unreadable(e) | LoadError::Malformed(e), _)) => return Err(e),
+    }
+    Ok(startup)
+}
+
+fn read_startup(path: &Path) -> std::io::Result<Result<StartupConfig>> {
+    use std::io::{self, ErrorKind};
+    use std::os::fd::AsRawFd;
+
+    let Some(cancel) = crate::server::startup_cancel_pipe() else {
+        return Ok(recover(path));
+    };
+    if crate::server::startup_cancelled() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    let (done, writer) = io::pipe()?;
+    let path = path.to_owned();
+    let reader = std::thread::Builder::new().spawn(move || {
+        // Closing the pipe signals completion even if the reader unwinds.
+        let _writer = writer;
+        recover(&path)
+    })?;
+    let mut fds = [cancel.as_raw_fd(), done.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: both descriptors stay open and fds holds two writable entries.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+        if crate::server::startup_cancelled() {
+            // A stalled open or read can outlive the CLI. Do not join it on exit.
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds[1].revents & libc::POLLHUP != 0 {
+            return reader
+                .join()
+                .map_err(|_| io::Error::other("config reader panicked"));
+        }
+        return Err(io::Error::other("unexpected startup pipe event"));
+    }
+}
+
+pub(crate) type FileRead = std::result::Result<
+    Option<(ServerConfig, codec::Generation)>,
+    (LoadError, Option<codec::Generation>),
+>;
 
 /// Keep a missing file distinct from an intentional edit to an empty file.
-pub(crate) fn load_optional_for_recovery(path: &Path) -> FileRead {
-    let mut malformed = None;
-    codec::load(path, |text| {
-        parse(text).map(Some).inspect_err(|_| {
-            malformed = Some(crate::hash::blake2s(&[text.as_bytes()]));
-        })
-    })
-    .map_err(|error| (error, malformed))
+pub(crate) fn load_optional_for_recovery(path: &Path, cancelled: &dyn Fn() -> bool) -> FileRead {
+    let (text, generation) = match codec::Generation::read(path, cancelled) {
+        Ok(snapshot) => snapshot,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err((
+                LoadError::Unreadable(errf!("read {}: {e}", path.display())),
+                None,
+            ))
+        }
+    };
+    parse(&text)
+        .map(|file| Some((file, generation)))
+        .map_err(|e| (codec::malformed(path, e), Some(generation)))
 }
 
 #[cfg(test)]
@@ -593,6 +693,11 @@ mod tests {
 
         // Quarantine preserves the original bytes under a sibling name and frees
         // the path so a fresh file can take its place.
+        let lock = std::fs::File::create_new(lock_path(&path)).unwrap();
+        lock.lock().unwrap();
+        assert!(quarantine(&path).is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[server\nid = ");
+        drop(lock);
         let backup = quarantine(&path).expect("rename aside succeeds");
         assert!(!path.exists(), "original is moved");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "[server\nid = ");
@@ -601,6 +706,9 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with("server.toml.corrupt-"));
+        save_atomic(&path, "[server]\n").unwrap();
+        assert!(quarantine(&path).is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[server]\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

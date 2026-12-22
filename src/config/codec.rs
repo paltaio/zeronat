@@ -10,7 +10,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -489,14 +489,125 @@ fn read(path: &Path) -> std::result::Result<Option<String>, LoadError> {
 }
 
 #[inline(never)]
-fn malformed(path: &Path, e: crate::Error) -> LoadError {
+pub(super) fn malformed(path: &Path, e: crate::Error) -> LoadError {
     LoadError::Malformed(errf!("parse {}: {e}", path.display()))
 }
 
-/// Best-effort move of an unparseable config aside (`<name>.corrupt-<unixsecs>`)
-/// so its contents stay recoverable before the server writes a fresh file in its
-/// place. Returns the backup path on success.
-pub fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
+/// Admin saves, clientctl and external editors serialize changes to a live
+/// config with an exclusive flock(2) on `<dir>/.<filename>.lock`. Keep the lock
+/// file in place across saves. Locking the config inode cannot protect a rename.
+pub fn lock_path(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(lock_path(path))
+}
+
+fn lock_reader(path: &Path, cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<File>> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock = match open_lock(path) {
+        Ok(lock) => lock,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EROFS)) => {
+            match File::options()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(lock_path(path))
+            {
+                Ok(lock) => lock,
+                // A read-only deployment may have no sibling lock.
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(_) if cancelled() => return Err(ErrorKind::Interrupted.into()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn lock_writer(path: &Path, aborted: &AtomicBool) -> Result<File> {
+    let lock = open_lock(path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !aborted.load(Ordering::Acquire) {
+        if std::time::Instant::now() >= deadline {
+            return Err("config writer lock timed out".into());
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(waiting) = LOCK_BUSY.lock().unwrap().take() {
+                    let _ = waiting.send(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("config save cancelled before rename".into())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Move a malformed server config aside if it still fails to parse.
+pub fn quarantine(path: &Path) -> Option<PathBuf> {
+    quarantine_if(path, |text| super::parse(text).is_err())
+}
+
+/// Recheck the file under the writer lock before moving it. Leave a busy
+/// config in place for the next reload.
+pub fn quarantine_if(path: &Path, malformed: impl FnOnce(&str) -> bool) -> Option<PathBuf> {
+    quarantine_unless_cancelled(path, malformed, || false)
+}
+
+pub(super) fn quarantine_unless_cancelled(
+    path: &Path,
+    malformed: impl FnOnce(&str) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> Option<PathBuf> {
+    if cancelled() {
+        return None;
+    }
+    let lock = open_lock(path).ok()?;
+    lock.try_lock().ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() || !malformed(&std::io::read_to_string(file).ok()?) {
+        return None;
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -504,64 +615,178 @@ pub fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
     let mut name = path.file_name()?.to_os_string();
     name.push(format!(".corrupt-{ts}"));
     let backup = path.with_file_name(name);
-    std::fs::rename(path, &backup).ok().map(|_| backup)
+    if backup.try_exists().ok()? || cancelled() {
+        return None;
+    }
+    std::fs::rename(path, &backup).ok()?;
+    let _ = File::open(parent_dir(path)).and_then(|dir| dir.sync_all());
+    Some(backup)
 }
 
-/// Write `text` to `path` crash-safely: write a same-directory temp file, fsync
-/// its data, rename it over the target, then fsync the parent directory so the
-/// rename itself survives a crash. The temp file takes the target's existing
-/// mode before the rename (owner-only for a fresh file: every config carries
-/// secrets), so a save never widens the file's permissions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct Generation {
+    dev: u64,
+    ino: u64,
+    modified: (i64, i64),
+    size: u64,
+    pub digest: [u8; 32],
+}
+
+impl Generation {
+    fn new(meta: &std::fs::Metadata, digest: [u8; 32]) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            size: meta.len(),
+            digest,
+        }
+    }
+
+    pub(super) fn read(
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::io::Result<(String, Self)> {
+        use std::io::Read;
+        let _lock = lock_reader(path, cancelled)?;
+        let mut file = File::open(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let digest = crate::hash::blake2s(&[text.as_bytes()]);
+        Ok((text, Self::new(&file.metadata()?, digest)))
+    }
+
+    fn matches(&self, path: &Path) -> std::io::Result<bool> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || Self::new(&meta, self.digest) != *self {
+            return Ok(false);
+        }
+        let bytes = std::io::read_to_string(file)?;
+        let digest = crate::hash::blake2s(&[bytes.as_bytes()]);
+        // Check the directory entry again in case the file moved during the read.
+        Ok(Self::new(&std::fs::metadata(path)?, digest) == *self)
+    }
+}
+
+#[cfg(test)]
+pub(crate) static BEFORE_LOCK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static LOCK_BUSY: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) static BEFORE_RENAME: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Publish a complete, synced config under the sibling lock (see [lock_path]).
+/// Conditional admin saves reject stale snapshots under that lock before the
+/// single rename. A crash leaves the old file or the complete new file.
+/// The parent directory is synced before releasing the lock.
 pub fn save_atomic(path: &Path, text: &str) -> Result<()> {
-    save_atomic_with_abort(path, text, &AtomicBool::new(false))
+    save_atomic_with_abort(path, text, &AtomicBool::new(false), None).map(|_| ())
 }
 
-pub(crate) fn save_atomic_with_abort(path: &Path, text: &str, aborted: &AtomicBool) -> Result<()> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+pub(crate) fn save_atomic_with_abort(
+    path: &Path,
+    text: &str,
+    aborted: &AtomicBool,
+    expected: Option<&Option<Generation>>,
+) -> Result<Generation> {
+    let dir = parent_dir(path);
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| -> crate::Error { errf!("invalid config path {}", path.display()) })?;
-    let tmp = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name,
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let (tmp, mut f) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(errf!("save {}: {e}", path.display())),
+        }
+    };
 
-    let write = || -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+    let publish = (|| -> Result<(Generation, File)> {
+        f.write_all(text.as_bytes())?;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_LOCK.lock().unwrap().take() {
+            hook();
+        }
+        let lock = lock_writer(path, aborted)?;
         let mode = match std::fs::metadata(path) {
             Ok(meta) => meta.permissions().mode(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
             Err(e) => return Err(e.into()),
         };
-        let mut f = File::create(&tmp)?;
-        // fchmod after create: the open(2) mode is masked by the umask, and
-        // the file is still empty here, so no secret bytes are ever readable
-        // through the default-mode window.
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        let saved = Generation::new(&f.metadata()?, crate::hash::blake2s(&[text.as_bytes()]));
+        if let Some(Some(generation)) = expected {
+            if !generation.matches(path).unwrap_or(false) {
+                return Err(
+                    "config conflict: file changed or became unreadable during save".into(),
+                );
+            }
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RENAME.lock().unwrap().take() {
+            hook();
+        }
         if aborted.load(Ordering::Acquire) {
             return Err("config save cancelled before rename".into());
         }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    };
+        if matches!(expected, Some(None)) {
+            std::fs::hard_link(&tmp, path).map_err(|e| -> crate::Error {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    "config conflict: file created during save".into()
+                } else {
+                    e.into()
+                }
+            })?;
+        } else {
+            std::fs::rename(&tmp, path)?;
+        }
+        Ok((saved, lock))
+    })();
 
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(errf!("save {}: {e}", path.display()));
-    }
-
+    let cleanup = remove_temp(&tmp, &f);
+    let (saved, _lock) = publish.map_err(|e| errf!("save {}: {e}", path.display()))?;
     File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
         errf!(
             "save {}: renamed file, durability indeterminate after directory sync failed: {e}",
             path.display()
         )
-    })
+    })?;
+    cleanup?;
+    Ok(saved)
+}
+
+fn remove_temp(path: &Path, file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let entry = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let ours = file.metadata()?;
+    if (ours.dev(), ours.ino()) == (entry.dev(), entry.ino()) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
 }

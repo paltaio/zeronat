@@ -770,7 +770,7 @@ impl TapSwitch {
     }
 
     pub fn close(&self) {
-        let ports = self.ports.lock().unwrap();
+        let ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         self.cancel_ports(&ports);
     }
 
@@ -925,7 +925,7 @@ impl TapSwitch {
     /// (e.g. dropped by its `SwitchHandle`) leaves the maps untouched.
     fn evict_port(&self, port_id: u32) {
         {
-            let mut ports = self.ports.lock().unwrap();
+            let mut ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(port) = ports.remove(&port_id) {
                 port.cancel.notify_one();
             }
@@ -936,7 +936,7 @@ impl TapSwitch {
         }
         self.macs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, &mut (p, _)| p != port_id);
     }
 

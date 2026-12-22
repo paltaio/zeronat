@@ -255,23 +255,11 @@ impl Rng {
     }
 }
 
-const LEGACY_WARNING: &[u8] =
-    b"warning: using legacy /dev/urandom without getrandom(2) or /dev/random\n";
+const LEGACY_WARNING: &str =
+    "warning: using legacy /dev/urandom without getrandom(2) or /dev/random";
 
 fn warn_legacy(fd: RawFd) {
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: pollfd is writable and the count is one.
-    if unsafe { libc::poll(&mut pollfd, 1, 0) } > 0
-        && pollfd.revents & libc::POLLOUT != 0
-        && pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
-    {
-        // SAFETY: the warning is readable for its full length.
-        unsafe { libc::write(fd, LEGACY_WARNING.as_ptr().cast(), LEGACY_WARNING.len()) };
-    }
+    crate::diagnostic::write_bounded(fd, format_args!("{LEGACY_WARNING}"));
 }
 
 fn getrandom(buf: &mut [u8], flags: libc::c_uint) -> io::Result<usize> {
@@ -410,6 +398,61 @@ mod tests {
     }
 
     #[test]
+    fn legacy_entropy_completes_with_stalled_regular_stderr() {
+        use std::io::{Seek, SeekFrom};
+        use std::process::Command;
+
+        if std::env::var_os("ZERONAT_TEST_LEGACY_STDERR").is_some() {
+            let counters = crate::test_hooks::Counters::default();
+            counters.set("128");
+            let rng = counters.legacy(true);
+            let limit = libc::rlimit {
+                rlim_cur: 4096,
+                rlim_max: 4096,
+            };
+            extern "C" fn stall(_: libc::c_int) {
+                // SAFETY: raise is signal-safe.
+                unsafe { libc::raise(libc::SIGSTOP) };
+            }
+            // SAFETY: only the isolated child changes its limit and handler.
+            unsafe {
+                assert_ne!(
+                    libc::signal(libc::SIGXFSZ, stall as *const () as _),
+                    libc::SIG_ERR
+                );
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+            rng.check_entropy_readiness_with(Duration::from_millis(500), None)
+                .unwrap();
+            return;
+        }
+
+        let dir = crate::test_hooks::Counters::default();
+        let mut file = File::create_new(dir.dir.join("stderr")).unwrap();
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env("ZERONAT_TEST_LEGACY_STDERR", "1")
+            .stderr(file.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(2) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("legacy warning blocked entropy selection");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
     fn legacy_warning_ignores_write_errors() {
         let full = File::options().write(true).open("/dev/full").unwrap();
         warn_legacy(full.as_raw_fd());
@@ -463,6 +506,6 @@ mod tests {
         drop(writer);
         let mut message = Vec::new();
         reader.read_to_end(&mut message).unwrap();
-        assert_eq!(message, LEGACY_WARNING);
+        assert_eq!(message, format!("{LEGACY_WARNING}\n").as_bytes());
     }
 }

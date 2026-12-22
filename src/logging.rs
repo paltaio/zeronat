@@ -43,10 +43,24 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// Writes one timestamped line to stderr; every `elog!` call site lands here.
 #[inline(never)]
 pub fn log_line(args: std::fmt::Arguments<'_>) {
-    eprintln!("{} {}", now_utc(), args);
+    write_stderr(format_args!("{} {}", now_utc(), args));
 }
 
-/// `eprintln!` with a leading UTC timestamp, for operational/runtime log lines.
+/// Drop diagnostics when the reader cannot keep up or has disconnected.
+pub fn write_stderr(args: std::fmt::Arguments<'_>) {
+    #[cfg(unix)]
+    write_diagnostic(libc::STDERR_FILENO, args);
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{args}");
+    }
+}
+
+#[cfg(unix)]
+use crate::secret::diagnostic::write as write_diagnostic;
+
+/// Write an operational log line with a UTC timestamp.
 #[macro_export]
 macro_rules! elog {
     ($($arg:tt)*) => {
@@ -57,6 +71,18 @@ macro_rules! elog {
 #[cfg(test)]
 mod tests {
     use super::fmt_utc;
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_diagnostic_descriptor_is_ignored() {
+        struct NeverFormat;
+        impl std::fmt::Display for NeverFormat {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                panic!("attempted delivery to a closed descriptor")
+            }
+        }
+        super::write_diagnostic(-1, format_args!("{NeverFormat}"));
+    }
 
     #[test]
     fn formats_known_instants() {

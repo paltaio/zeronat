@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::io::{unix::AsyncFd, Interest, Ready};
@@ -797,15 +797,30 @@ struct Drops {
     tx: AtomicUsize,
 }
 
+#[cfg(test)]
+static AFTER_LINK_ERROR: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkState {
+    Up,
+    Down,
+    Fatal,
+}
+
 pub struct RawPacket {
     fd: AsyncFd<OwnedFd>,
     // Aborted relays may retain the packet socket until their next poll.
     firewall: Option<Arc<super::EbtablesGuard>>,
     iface_lock: Option<Arc<super::RawIfaceLock>>,
+    iface: String,
     ifindex: i32,
     iface_mac: Mac,
     iface_mtu: usize,
-    down: AtomicBool,
+    // Both directions consume the same socket error. Hold this lock through
+    // the syscall and any resulting name and index checks.
+    link: Mutex<LinkState>,
+    link_changed: Notify,
     drops: Drops,
 }
 
@@ -908,6 +923,13 @@ fn bind_and_drain(fd: RawFd, index: i32) -> io::Result<bool> {
     Ok(false)
 }
 
+fn is_link_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTDOWN)
+    )
+}
+
 fn recv_packet(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, u8)> {
     let mut addr = packet_addr(0, 0);
     let mut len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
@@ -946,10 +968,12 @@ impl RawPacket {
             fd: register_socket(fd)?,
             firewall: None,
             iface_lock: None,
+            iface: String::new(),
             ifindex: 0,
             iface_mac,
             iface_mtu,
-            down: AtomicBool::new(false),
+            link: Mutex::new(LinkState::Up),
+            link_changed: Notify::new(),
             drops: Drops::default(),
         })
     }
@@ -991,15 +1015,15 @@ impl RawPacket {
             fd: register_socket(fd)?,
             firewall: None,
             iface_lock: None,
+            iface: iface.to_owned(),
             ifindex: index,
             iface_mac,
             iface_mtu: mtu as usize,
-            down: AtomicBool::new(down),
+            link: Mutex::new(if down { LinkState::Down } else { LinkState::Up }),
+            link_changed: Notify::new(),
             drops: Drops::default(),
         };
-        if down {
-            raw.refresh_link_state()?;
-        }
+        raw.refresh_link_state(&mut *raw.link_state()?)?;
         Ok(raw)
     }
 
@@ -1014,7 +1038,32 @@ impl RawPacket {
         Ok(())
     }
 
-    fn refresh_link_state(&self) -> io::Result<()> {
+    fn link_state(&self) -> io::Result<MutexGuard<'_, LinkState>> {
+        let link = self
+            .link
+            .lock()
+            .map_err(|_| io::Error::other("link state poisoned"))?;
+        if *link == LinkState::Fatal {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        Ok(link)
+    }
+
+    fn refresh_link_state(&self, state: &mut LinkState) -> io::Result<()> {
+        match self.check_link() {
+            Ok(current) => {
+                *state = current;
+                Ok(())
+            }
+            Err(e) => {
+                *state = LinkState::Fatal;
+                self.link_changed.notify_one();
+                Err(e)
+            }
+        }
+    }
+
+    fn check_link(&self) -> io::Result<LinkState> {
         self.verify_bound_link()?;
         let mut buf = [0; libc::IFNAMSIZ];
         // SAFETY: buf holds IFNAMSIZ writable characters for the current name.
@@ -1023,10 +1072,16 @@ impl RawPacket {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         // SAFETY: if_indextoname returned a NUL-terminated name in buf.
-        let name = unsafe { std::ffi::CStr::from_ptr(name) }
-            .to_str()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let name = unsafe { std::ffi::CStr::from_ptr(name) };
+        // The firewall rules and interface lock follow the configured name.
+        if name.to_bytes() != self.iface.as_bytes() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         let control = control_socket()?;
+        let name = self.iface.as_str();
+        if ifindex(&control, name)? != self.ifindex {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         let req = match link_ioctl(&control, name, libc::SIOCGIFFLAGS) {
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) => {
                 return Err(io::Error::from_raw_os_error(libc::ENODEV));
@@ -1036,8 +1091,11 @@ impl RawPacket {
         // SAFETY: SIOCGIFFLAGS initialized the flags member.
         let flags = unsafe { req.ifr_ifru.ifru_flags };
         let is_up = flags & libc::IFF_UP as i16 != 0;
-        self.down.store(!is_up, Ordering::Relaxed);
-        Ok(())
+        Ok(if is_up {
+            LinkState::Up
+        } else {
+            LinkState::Down
+        })
     }
 
     pub fn iface_mac(&self) -> Mac {
@@ -1077,62 +1135,91 @@ impl RawPacket {
             if *shutdown.borrow() {
                 return Ok(ReadOutcome::Shutdown);
             }
+            let down = *self.link_state()? == LinkState::Down;
             let mut guard = tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|&s| s) => return Ok(ReadOutcome::Shutdown),
+                _ = self.link_changed.notified() => continue,
                 // Deletion and idle recovery can both leave a down socket silent.
                 _ = async { tokio::time::sleep(Duration::from_millis(250)).await },
-                    if self.down.load(Ordering::Relaxed) => {
-                    self.refresh_link_state()?;
+                    if down => {
+                    self.refresh_link_state(&mut *self.link_state()?)?;
                     continue;
                 }
                 // Link loss can signal EPOLLERR without EPOLLIN.
                 ready = self.fd.ready(Interest::READABLE | Interest::ERROR) => ready?,
             };
-            let Ok(packet) = guard.try_io(|inner| recv_packet(inner.as_raw_fd(), buf)) else {
-                continue;
-            };
-            // recvfrom can consume the socket error without returning WouldBlock.
-            if guard.ready().is_error() {
-                guard.clear_ready_matching(Ready::ERROR);
-            }
-            let counter = match packet {
-                Ok((n, _)) if n > buf.len() => &self.drops.truncated,
-                Ok((n, _)) if n > self.max_frame_len() => &self.drops.oversized,
-                Ok((n, _)) if n < 14 => &self.drops.short,
-                Ok((_, libc::PACKET_OUTGOING)) => &self.drops.outgoing,
-                Ok((n, _)) => {
-                    // A frame queued before ENETDOWN can outlive the link transition.
-                    if self.down.load(Ordering::Relaxed) {
-                        self.refresh_link_state()?;
-                    }
-                    buf.truncate(n);
-                    return Ok(ReadOutcome::Frame);
+            let error = {
+                let mut state = self.link_state()?;
+                let Ok(packet) = guard.try_io(|inner| recv_packet(inner.as_raw_fd(), buf)) else {
+                    continue;
+                };
+                // recvfrom can consume the socket error without returning WouldBlock.
+                let signalled = guard.ready().is_error();
+                if signalled {
+                    guard.clear_ready_matching(Ready::ERROR);
                 }
-                Err(e) => match e.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    Some(libc::ENOBUFS) => &self.drops.enobufs,
-                    Some(libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTDOWN) => {
-                        self.verify_bound_link()?;
-                        if !self.down.swap(true, Ordering::Relaxed) {
-                            crate::elog!("warning: interface {} unavailable: {e}", self.ifindex);
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = shutdown.wait_for(|&s| s) => return Ok(ReadOutcome::Shutdown),
-                            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                        }
-                        self.refresh_link_state()?;
+                let link_error = packet.as_ref().is_err_and(is_link_error);
+                #[cfg(test)]
+                if link_error {
+                    if let Some(hook) = AFTER_LINK_ERROR.lock().unwrap().take() {
+                        hook();
+                    }
+                }
+                if signalled || link_error || *state == LinkState::Down {
+                    self.refresh_link_state(&mut state)?;
+                }
+                match packet {
+                    Ok((n, kind)) => {
+                        let counter = if n > buf.len() {
+                            &self.drops.truncated
+                        } else if n > self.max_frame_len() {
+                            &self.drops.oversized
+                        } else if n < 14 {
+                            &self.drops.short
+                        } else if kind == libc::PACKET_OUTGOING {
+                            &self.drops.outgoing
+                        } else {
+                            buf.truncate(n);
+                            return Ok(ReadOutcome::Frame);
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    _ => return Err(e.into()),
-                },
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                        self.drops.enobufs.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) if link_error => e,
+                    Err(e) => {
+                        *state = LinkState::Fatal;
+                        return Err(e.into());
+                    }
+                }
             };
-            counter.fetch_add(1, Ordering::Relaxed);
+            if !down {
+                crate::elog!("warning: interface {} unavailable: {error}", self.ifindex);
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&s| s) => return Ok(ReadOutcome::Shutdown),
+                _ = self.link_changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            self.refresh_link_state(&mut *self.link_state()?)?;
         }
     }
 
     pub fn try_write_frame(&self, frame: &[u8]) -> Result<TryTxOutcome> {
+        let mut state = self.link_state()?;
+        if *state == LinkState::Down {
+            self.refresh_link_state(&mut state)?;
+            if *state == LinkState::Down {
+                self.drops.tx.fetch_add(1, Ordering::Relaxed);
+                return Ok(TryTxOutcome::Dropped);
+            }
+        }
         if !(14..=self.max_frame_len()).contains(&frame.len()) {
             self.drops.tx.fetch_add(1, Ordering::Relaxed);
             return Ok(TryTxOutcome::Dropped);
@@ -1159,12 +1246,17 @@ impl RawPacket {
             {
                 return Ok(TryTxOutcome::WouldBlock)
             }
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::ENOBUFS | libc::ENETDOWN | libc::ENETUNREACH | libc::EMSGSIZE)
-                ) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) if is_link_error(&e) => {
+                // send can consume the only link error before recvfrom sees it.
+                self.refresh_link_state(&mut state)?;
+                self.link_changed.notify_one();
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::EMSGSIZE)) => {}
+            Err(e) => {
+                *state = LinkState::Fatal;
+                self.link_changed.notify_one();
+                return Err(e.into());
+            }
         }
         self.drops.tx.fetch_add(1, Ordering::Relaxed);
         Ok(TryTxOutcome::Dropped)
@@ -1588,10 +1680,12 @@ mod tests {
             fd: register_socket(fd)?,
             firewall: None,
             iface_lock: None,
+            iface: String::new(),
             ifindex: 0,
             iface_mac: WAN,
             iface_mtu: 1500,
-            down: AtomicBool::new(false),
+            link: Mutex::new(LinkState::Up),
+            link_changed: Notify::new(),
             drops: Drops::default(),
         };
         let (_tx, mut shutdown) = watch::channel(false);
@@ -1651,7 +1745,7 @@ mod tests {
             assert!(timeout(Duration::from_millis(180), &mut read)
                 .await
                 .is_err());
-            assert_eq!(raw.down.load(Ordering::Relaxed), down);
+            assert_eq!(*raw.link_state()? == LinkState::Down, down);
             netns_test::delete_link(iface)?;
             let error = timeout(WAIT, read).await?.unwrap_err();
             assert_eq!(
@@ -1687,7 +1781,7 @@ mod tests {
             ReadOutcome::Frame
         );
         assert_eq!(buf, sent);
-        assert!(raw.down.load(Ordering::Relaxed));
+        assert!(*raw.link_state()? == LinkState::Down);
         netns_test::delete_link("wan0_veth")?;
         let read = raw.read_frame_into(&mut buf, &mut shutdown);
         let error = timeout(WAIT, read).await?.unwrap_err();
@@ -1706,14 +1800,98 @@ mod tests {
         netns_test::set_link_down("wan0_veth")?;
         let raw = RawPacket::open("wan0_veth")?;
         raw.update_filter(&[])?;
-        assert!(raw.down.load(Ordering::Relaxed));
+        assert!(*raw.link_state()? == LinkState::Down);
         let (_tx, mut shutdown) = watch::channel(false);
         let mut buf = Vec::new();
         let read = raw.read_frame_into(&mut buf, &mut shutdown);
         tokio::pin!(read);
         netns_test::set_link_up("wan0_veth")?;
         assert!(timeout(WAIT, &mut read).await.is_err());
-        assert!(!raw.down.load(Ordering::Relaxed));
+        assert!(*raw.link_state()? != LinkState::Down);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires root netns"]
+    async fn concurrent_rx_tx_stop_on_rename_after_link_error() -> Result<()> {
+        netns_test::assert_root_netns();
+        let _topology = BridgedVethTopology::new()?;
+        let raw = Arc::new(RawPacket::open("wan0_veth")?);
+        raw.update_filter(&[WAN])?;
+        let filter = bpf::build_pppoe_filter(&[WAN])?;
+        let peer = netns_test::open_packet_socket("wan0_peer", Some(bpf::as_libc_slice(&filter)))?;
+        drop(timeout(WAIT, raw.fd.writable()).await??);
+        let (consumed, blocked) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *AFTER_LINK_ERROR.lock().unwrap() = Some(Box::new(move || {
+            consumed.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let rx = raw.clone();
+        let reader = crate::spawn(async move {
+            let (_tx, mut shutdown) = watch::channel(false);
+            let mut buf = Vec::new();
+            loop {
+                if let Err(e) = rx.read_frame_into(&mut buf, &mut shutdown).await {
+                    break e;
+                }
+            }
+        });
+        netns_test::set_link_down("wan0_veth")?;
+        timeout(WAIT, blocked).await??;
+        netns_test::ip(&["link", "set", "wan0_veth", "name", "renamed0"])?;
+        netns_test::set_link_up("renamed0")?;
+        let tx = raw.clone();
+        let (attempt, started) = tokio::sync::oneshot::channel();
+        let writer = crate::spawn(async move {
+            let packet = frame(60);
+            attempt.send(()).unwrap();
+            loop {
+                match tx.try_write_frame(&packet) {
+                    Ok(TryTxOutcome::Sent) => panic!("sent on renamed interface"),
+                    Ok(_) => tokio::task::yield_now().await,
+                    Err(e) => break e,
+                }
+            }
+        });
+        timeout(WAIT, started).await??;
+        let leaked = peer.recv_frame_timeout(Duration::from_millis(100))?;
+        release.send(())?;
+        let rx = timeout(WAIT, reader).await??;
+        let tx = timeout(WAIT, writer).await?;
+        let queued = peer.recv_frame_timeout(Duration::ZERO)?;
+        netns_test::delete_link("renamed0")?;
+        for error in [rx, tx?, raw.try_write_frame(&frame(60)).unwrap_err()] {
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(libc::ENODEV)
+            );
+        }
+        assert!(leaked.is_none());
+        assert!(queued.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root netns"]
+    async fn tx_rejects_rename_before_reader_observes_link_loss() -> Result<()> {
+        netns_test::assert_root_netns();
+        let _topology = BridgedVethTopology::new()?;
+        let raw = RawPacket::open("wan0_veth")?;
+        drop(timeout(WAIT, raw.fd.writable()).await??);
+        netns_test::set_link_down("wan0_veth")?;
+        netns_test::ip(&["link", "set", "wan0_veth", "name", "renamed0"])?;
+        netns_test::set_link_up("renamed0")?;
+        let mut result = raw.try_write_frame(&frame(60));
+        if matches!(result, Ok(TryTxOutcome::Dropped)) {
+            result = raw.try_write_frame(&frame(60));
+        }
+        netns_test::delete_link("renamed0")?;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENODEV)
+        );
         Ok(())
     }
 
@@ -1798,7 +1976,7 @@ mod tests {
         };
         assert_eq!(outcome, ReadOutcome::Frame);
         assert_eq!(buf, sent);
-        assert!(!raw.down.load(Ordering::Relaxed));
+        assert!(*raw.link_state()? != LinkState::Down);
         Ok(())
     }
 
@@ -1854,7 +2032,6 @@ mod tests {
         let (macs, saw_bridge) = read_fdb_netlink(br.index, &links, &masters, None)?;
         assert!(saw_bridge);
         assert!(macs.contains(&STATION));
-        netlink_multipart_interrupted_and_absolute_deadline();
         Ok(())
     }
 
@@ -2033,7 +2210,7 @@ mod tests {
             stop
         );
         assert_eq!(result??, ReadOutcome::Shutdown);
-        assert!(raw.down.load(Ordering::Relaxed));
+        assert!(*raw.link_state()? == LinkState::Down);
 
         let (tx, mut shutdown) = watch::channel(false);
         let restore = async {
@@ -2051,7 +2228,7 @@ mod tests {
         };
         assert_eq!(outcome, ReadOutcome::Frame);
         assert_eq!(buf, fresh);
-        assert!(!raw.down.load(Ordering::Relaxed));
+        assert!(*raw.link_state()? != LinkState::Down);
 
         let cancel = Notify::new();
         let deadline = tokio::time::Instant::now() + WAIT;

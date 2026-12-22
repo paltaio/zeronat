@@ -369,7 +369,7 @@ impl RawBridge {
     }
 
     pub(super) fn evict(&self, switch: &TapSwitch, ports: &HashMap<u32, SwitchPort>, id: u32) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = false;
         for slot in &mut state.leases {
             if slot.as_ref().is_some_and(|l| l.port_id == id) {
@@ -430,7 +430,11 @@ impl RawBridge {
                 Ok(ReadOutcome::Frame) => self.ingress(switch, &buf),
                 Ok(ReadOutcome::Shutdown) => break,
                 Err(error) => {
-                    self.fail(switch, &switch.ports.lock().unwrap(), &error);
+                    self.fail(
+                        switch,
+                        &switch.ports.lock().unwrap_or_else(|e| e.into_inner()),
+                        &error,
+                    );
                     break;
                 }
             }

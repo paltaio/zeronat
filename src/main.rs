@@ -1274,19 +1274,38 @@ fn parse_admin(iter: Args) -> Result<Cmd> {
     })
 }
 
-fn main() {
-    if let Err(e) = start() {
-        // Print via Display, not Debug. The size-optimized release build
-        // (-Zfmt-debug=none) compiles Debug formatting to nothing, so a
-        // `main() -> Result` would surface every fatal error as a blank line.
-        eprintln!("error: {e}");
-        std::process::exit(1);
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let cmd = match parse_args() {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let is_server = matches!(cmd, Cmd::Server(_));
+    if is_server {
+        if let Err(e) = server::install_startup_signals() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
     }
+    #[cfg(unix)]
+    let _log = is_server.then(zeronat::secret::diagnostic::server_log);
+    if let Err(e) = start(cmd) {
+        // The size-optimized build compiles Debug formatting to nothing.
+        if is_server {
+            zeronat::logging::write_stderr(format_args!("error: {e}"));
+        } else {
+            eprintln!("error: {e}");
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
-fn start() -> Result<()> {
+fn start(cmd: Cmd) -> Result<()> {
     use tokio::runtime::Builder;
-    let cmd = parse_args()?;
     let is_server = matches!(cmd, Cmd::Server(_));
     let workers = if let Cmd::Server(args) = &cmd {
         if args.allow_legacy_urandom {
@@ -1379,7 +1398,9 @@ fn load_client_file(path: &std::path::Path) -> Result<Box<ClientConfig>> {
     match zeronat::clientcfg::load(path) {
         Ok(cfg) => Ok(Box::new(cfg)),
         Err(zeronat::config::LoadError::Malformed(e)) => {
-            match zeronat::config::quarantine(path) {
+            match zeronat::config::quarantine_if(path, |text| {
+                zeronat::clientcfg::parse_client(text).is_err()
+            }) {
                 Some(b) => zeronat::elog!(
                     "config: {e}; moved aside to {}; starting from command-line settings",
                     b.display()
@@ -1430,30 +1451,12 @@ fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
     // crash-looping under a restart policy; an unreadable file (permission
     // or transient IO) is fatal, because falling back here would let the
     // next mutation overwrite intact state we never managed to read.
-    let mut self_healed = false;
-    let mut malformed_config = None;
-    let file = match &config {
-        Some(path) => match zeronat::config::load_for_recovery(path) {
-            Ok(cfg) => cfg,
-            Err((zeronat::config::LoadError::Malformed(e), digest)) => {
-                match zeronat::config::quarantine(path) {
-                    Some(b) => zeronat::elog!(
-                        "config: {e}; moved aside to {}; starting from command-line settings and rewriting on the next change",
-                        b.display()
-                    ),
-                    None => {
-                        malformed_config = digest;
-                        zeronat::elog!(
-                            "config: {e}; could not set the file aside; using command-line settings until the next edit"
-                        );
-                    }
-                }
-                self_healed = true;
-                zeronat::config::ServerConfig::default()
-            }
-            Err((zeronat::config::LoadError::Unreadable(e), _)) => return Err(e),
-        },
-        None => zeronat::config::ServerConfig::default(),
+    let (file, self_healed, malformed_config) = match &config {
+        Some(path) => {
+            let startup = zeronat::config::load_for_startup(path)?;
+            (startup.file, startup.recovered, startup.malformed)
+        }
+        None => (zeronat::config::ServerConfig::default(), false, None),
     };
 
     // A valid file's identity/control win over the CLI; a present CLI flag
@@ -2127,7 +2130,10 @@ fn boot_from_cli(
 
 async fn run(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Server(args) => server::run(server_boot(*args)?).await,
+        Cmd::Server(args) => match server_boot(*args) {
+            _ if server::startup_cancelled() => Ok(()),
+            settings => server::run(settings?).await,
+        },
         Cmd::Client(args) => {
             let (active, settings) = client_boot(args)?;
             client::run_switchable(active, settings).await

@@ -2,6 +2,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::{fmt, io};
 
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod diagnostic;
+
 #[cfg(target_os = "linux")]
 mod linux;
 

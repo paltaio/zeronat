@@ -1,12 +1,12 @@
 //! Waits for edits to one file: inotify on its directory on Linux, polling its
-//! size and modification time elsewhere or when inotify cannot be set up.
+//! contents and metadata elsewhere or when inotify cannot be set up.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{oneshot, Semaphore};
 
-type Stamp = Option<(SystemTime, u64)>;
+type Stamp = Option<(SystemTime, u64, [u8; 32])>;
 
 /// How often a polled file is checked.
 const POLL: Duration = Duration::from_secs(2);
@@ -26,8 +26,24 @@ pub(crate) struct FileWatch {
 }
 
 fn stamp(path: &Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some((
+        meta.modified().ok()?,
+        meta.len(),
+        crate::hash::blake2s(&[&bytes]),
+    ))
 }
 
 impl FileWatch {
@@ -51,6 +67,12 @@ impl FileWatch {
             #[cfg(test)]
             before_stamp: None,
         }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn force_polling(&mut self) {
+        self.inotify = None;
+        self.stamp = stamp(&self.path);
     }
 
     /// Return once the file has been written or replaced.
@@ -154,7 +176,7 @@ mod inotify {
                 libc::inotify_add_watch(
                     fd.as_raw_fd(),
                     dir.as_ptr(),
-                    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_ATTRIB,
+                    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_ATTRIB | libc::IN_CREATE,
                 )
             };
             if wd < 0 {
@@ -166,12 +188,20 @@ mod inotify {
             Ok(Watch { fd, name })
         }
 
-        /// Return after an event for the file, once events have stopped for
-        /// `SETTLE`.
+        /// Coalesce writes to the watched file for at most four quiet periods.
         pub(super) async fn changed(&self) -> io::Result<()> {
+            use tokio::time::{timeout_at, Instant};
             while !self.read().await? {}
-            while let Ok(read) = tokio::time::timeout(super::SETTLE, self.read()).await {
-                read?;
+            let start = Instant::now();
+            let limit = start + super::SETTLE * 4;
+            let mut deadline = start + super::SETTLE;
+            while Instant::now() < deadline {
+                let Ok(batch) = timeout_at(deadline, self.read()).await else {
+                    break;
+                };
+                if batch? {
+                    deadline = limit.min(Instant::now() + super::SETTLE);
+                }
             }
             Ok(())
         }
@@ -233,6 +263,24 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn first_hard_link_publication_wakes_watcher() {
+        let dir = temp_dir();
+        let path = dir.join("server.toml");
+        let mut watch = FileWatch::new(&path);
+        crate::config::codec::save_atomic_with_abort(
+            &path,
+            "[server]\n",
+            &std::sync::atomic::AtomicBool::new(false),
+            Some(&None),
+        )
+        .unwrap();
+        tokio::time::timeout(POLL / 2, watch.changed())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An in-place write and a replace by rename both wake the watch well

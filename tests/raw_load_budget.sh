@@ -22,7 +22,13 @@ cleanup() {
     done
     kill -KILL -- "-$job" 2>/dev/null || true
     wait "$job" 2>/dev/null || true
-    while kill -0 -- "-$job" 2>/dev/null; do sleep 0.02; done
+    for ((i=0; i<50; i++)); do
+      kill -0 -- "-$job" 2>/dev/null || break
+      sleep 0.02
+    done
+    if kill -0 -- "-$job" 2>/dev/null; then
+      echo "Process group $job still present one second after SIGKILL" >&2
+    fi
   fi
   rm -rf "$tmp"
 }

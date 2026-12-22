@@ -546,27 +546,9 @@ impl EbtablesGuard {
 }
 
 fn write_cleanup_error(chain: &str, err: &dyn std::fmt::Display) {
-    use std::io::Write;
-
-    let mut stderr = libc::pollfd {
-        fd: libc::STDERR_FILENO,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    const CAP: usize = 512;
-    let mut buf = [0; CAP];
-    let mut remaining = &mut buf[..];
-    let _ = writeln!(
-        remaining,
+    crate::logging::write_stderr(format_args!(
         "failed to clean up ebtables chain {chain}: {err}"
-    );
-    let len = CAP - remaining.len();
-    // SAFETY: stderr and the initialized message are live across both calls.
-    unsafe {
-        if libc::poll(&mut stderr, 1, 0) == 1 && stderr.revents == libc::POLLOUT {
-            libc::write(stderr.fd, buf.as_ptr().cast(), len);
-        }
-    }
+    ));
 }
 
 impl Drop for EbtablesGuard {
