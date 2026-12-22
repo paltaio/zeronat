@@ -105,7 +105,7 @@ pub struct Node {
 
 impl Node {
     pub async fn new() -> Result<Self> {
-        let sock = UdpSocket::bind("0.0.0.0:0").await?;
+        let sock = UdpSocket::bind(crate::sync::UNSPECIFIED_V4).await?;
         let mut id = [0u8; 20];
         crate::secret::fill_bytes(&mut id)?;
         Ok(Node { sock, id })

@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace]
-members = ["crates/tui", "crates/installer", "crates/install-support", "crates/secret", "crates/znpppoe"]
+members = ["crates/crypto", "crates/hot", "crates/tui", "crates/installer", "crates/install-support", "crates/secret", "crates/znpppoe"]
 default-members = ["."]
 
 # znpppoe links this crate by path and speaks its wire protocol, so the two
@@ -15,20 +15,15 @@ version = "0.30.0"
 
 [features]
 default = ["dht", "tui"]
-dht = ["dep:ed25519-dalek", "dep:sha1", "dep:sha2"]
+dht = []
 # Interactive admin console (unix only; prints the snapshot and exits without it).
 tui = ["dep:zntui"]
 
 [dependencies]
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
-x25519-dalek = { version = "2", default-features = false }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-kcp = { version = "0.6", default-features = false }
-md-5 = { version = "0.10", default-features = false }
-ed25519-dalek = { version = "2", default-features = false, optional = true }
-sha1 = { version = "0.10", default-features = false, optional = true }
-sha2 = { version = "0.10", default-features = false, features = ["std", "force-soft"], optional = true }
 zntui = { path = "crates/tui", optional = true }
+zeronat-crypto = { path = "crates/crypto" }
+zeronat-hot = { path = "crates/hot" }
 zeronat-install-support = { path = "crates/install-support" }
 zeronat-secret = { path = "crates/secret" }
 
@@ -39,11 +34,13 @@ signal-hook-registry = "1.4"
 
 [dev-dependencies]
 blake2 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "2", default-features = false }
 hmac = "0.12"
-sha2 = { version = "0.10", default-features = false, features = ["std", "force-soft"] }
+sha2 = { version = "0.10", default-features = false, features = ["std", "force-soft", "force-soft-compact"] }
 snow = "0.9"
 tokio = { version = "1", features = ["test-util"] }
+x25519-dalek = { version = "2", default-features = false }
 zeronat-secret = { path = "crates/secret", features = ["test-hooks"] }
 
 # Drives the interactive consoles over a pseudo-terminal; needs its own main
@@ -60,6 +57,11 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[profile.release.package.zeronat-hot]
+opt-level = 2
+
 [profile.modem]
 inherits = "release"
-opt-level = 3
+
+[profile.modem.package.zeronat-hot]
+opt-level = 2

@@ -144,7 +144,7 @@ impl Rng {
             .open(path.as_ref())?;
         let metadata = file.metadata()?;
         if !metadata.file_type().is_char_device() {
-            return Err(io::Error::new(
+            return Err(crate::io_error(
                 ErrorKind::InvalidData,
                 "expected a character device",
             ));
@@ -154,7 +154,7 @@ impl Rng {
             return Ok(file);
         }
         if metadata.rdev() != expected {
-            return Err(io::Error::new(
+            return Err(crate::io_error(
                 ErrorKind::InvalidData,
                 format!("{path} has the wrong device number"),
             ));
@@ -176,7 +176,11 @@ impl Rng {
         let mut remaining = wait.check_probe()?;
         loop {
             let slice = remaining.min(self.interval);
-            let ms = slice.as_nanos().div_ceil(1_000_000) as libc::c_int;
+            let ms = slice
+                .as_secs()
+                .saturating_mul(1000)
+                .saturating_add(u64::from(slice.subsec_nanos().div_ceil(1_000_000)))
+                .min(libc::c_int::MAX as u64) as libc::c_int;
             // SAFETY: fd is one writable pollfd and random owns the descriptor.
             if unsafe { libc::poll(&mut fd, 1, ms) } < 0 {
                 let e = io::Error::last_os_error();
@@ -187,7 +191,7 @@ impl Rng {
                 return Err(e);
             }
             if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                return Err(io::Error::other(format!(
+                return Err(crate::io_other(format!(
                     "poll {} returned {:#x}",
                     self.random, fd.revents
                 )));
@@ -204,7 +208,7 @@ impl Rng {
 
     fn check_legacy(&self, wait: &Wait<'_>) -> io::Result<()> {
         if !self.allow_legacy(|key| std::env::var_os(key)) {
-            return Err(io::Error::new(ErrorKind::PermissionDenied,
+            return Err(crate::io_error(ErrorKind::PermissionDenied,
                 "kernel lacks getrandom(2) and /dev/random. Cannot verify random pool initialization. Verify hardware entropy before setting --allow-legacy-urandom or ZERONAT_ALLOW_LEGACY_URANDOM=1"));
         }
         static WARNED: AtomicBool = AtomicBool::new(false);
@@ -213,19 +217,19 @@ impl Rng {
         }
         let threshold = fs::read_to_string(self.threshold.as_ref())
             .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
+            .and_then(|s| s.trim_ascii().parse::<u32>().ok())
             .unwrap_or(64)
             .clamp(16, 64);
         wait.check_probe()?;
         loop {
             let raw = fs::read_to_string(self.entropy.as_ref())
                 .map_err(|e| wait.context(&self.entropy, e))?;
-            let raw = raw.trim();
+            let raw = raw.trim_ascii();
             let last = raw.parse::<u32>().map_err(|_| {
-                let value: String = raw.escape_default().take(32).collect();
+                let value = escape_ascii_bounded(raw, 32);
                 wait.context(
                     &self.entropy,
-                    io::Error::new(ErrorKind::InvalidData, format!("invalid value \"{value}\"")),
+                    crate::io_error(ErrorKind::InvalidData, format!("invalid value \"{value}\"")),
                 )
             })?;
             if last >= threshold {
@@ -234,7 +238,7 @@ impl Rng {
             wait.pause(self.interval * 2).map_err(|e| {
                 wait.context(
                     &self.entropy,
-                    io::Error::new(
+                    crate::io_error(
                         e.kind(),
                         format!("{e}, last value {last} bits, need {threshold}"),
                     ),
@@ -248,7 +252,7 @@ impl Rng {
         if probe.iter().all(|&b| b == probe[0]) {
             return Err(wait.context(
                 &self.urandom,
-                io::Error::new(ErrorKind::InvalidData, "32 identical bytes"),
+                crate::io_error(ErrorKind::InvalidData, "32 identical bytes"),
             ));
         }
         Ok(())
@@ -310,11 +314,48 @@ impl Wait<'_> {
     }
 
     fn context(&self, path: &str, e: io::Error) -> io::Error {
-        io::Error::new(
+        crate::io_error(
             e.kind(),
-            format!("{path} after {}ms: {e}", self.start.elapsed().as_millis()),
+            format!(
+                "{path} after {}ms: {e}",
+                self.start.elapsed().as_millis() as u64
+            ),
         )
     }
+}
+
+fn escape_ascii_bounded(raw: &str, limit: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(limit);
+    for b in raw.bytes() {
+        let mut tmp = [0u8; 4];
+        let piece: &[u8] = match b {
+            b'\t' => b"\\t",
+            b'\r' => b"\\r",
+            b'\n' => b"\\n",
+            b'\\' => b"\\\\",
+            b'\'' => b"\\'",
+            b'"' => b"\\\"",
+            0x20..=0x7e => {
+                tmp[0] = b;
+                &tmp[..1]
+            }
+            _ => {
+                tmp[0] = b'\\';
+                tmp[1] = b'x';
+                tmp[2] = HEX[(b >> 4) as usize];
+                tmp[3] = HEX[(b & 0xf) as usize];
+                &tmp[..4]
+            }
+        };
+        for &c in piece {
+            if out.len() >= limit {
+                return out;
+            }
+            out.push(c as char);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -80,7 +80,7 @@ pub(crate) fn split_kv(line: &str) -> Option<(&str, &str)> {
         } else if c == '"' {
             in_str = true;
         } else if c == '=' {
-            return Some((line[..i].trim(), line[i + 1..].trim()));
+            return Some((line[..i].trim_ascii(), line[i + 1..].trim_ascii()));
         }
     }
     None
@@ -123,7 +123,7 @@ fn lex_scalar(value: &str, n: usize) -> Result<Scalar> {
     }
     if value.starts_with('"') {
         let (out, rest) = lex_string(value, n)?;
-        if rest.trim().is_empty() {
+        if rest.trim_ascii().is_empty() {
             Ok(Scalar::Str(out))
         } else {
             Err(err(n, "trailing characters after string value"))
@@ -152,13 +152,13 @@ pub(crate) fn parse_string_list(value: &str, n: usize) -> Result<Vec<String>> {
         .and_then(|v| v.strip_suffix(']'))
         .ok_or_else(|| err(n, "expected a list of quoted strings"))?;
     let mut out = Vec::new();
-    let mut rest = inner.trim_start();
+    let mut rest = inner.trim_ascii_start();
     while !rest.is_empty() {
         let (s, after) = lex_string(rest, n)?;
         out.push(s);
-        rest = after.trim_start();
+        rest = after.trim_ascii_start();
         match rest.strip_prefix(',') {
-            Some(tail) => rest = tail.trim_start(),
+            Some(tail) => rest = tail.trim_ascii_start(),
             None if rest.is_empty() => break,
             None => return Err(err(n, "expected `,` between list entries")),
         }
@@ -402,7 +402,7 @@ pub(crate) fn parse_tables(
     let mut record_keys: Vec<&str> = Vec::new();
 
     for (lineno, raw) in text.lines().enumerate() {
-        let line = strip_comment(raw).trim();
+        let line = strip_comment(raw).trim_ascii();
         if line.is_empty() {
             continue;
         }
@@ -433,7 +433,7 @@ pub(crate) fn parse_tables(
         }
 
         let (key, value) = split_kv(line).ok_or_else(|| err(n, "expected key = value"))?;
-        if key.is_empty() || key.contains(|c: char| c.is_whitespace()) {
+        if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(err(n, "invalid key"));
         }
         let Some(idx) = section else {

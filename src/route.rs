@@ -139,7 +139,7 @@ const RTF_GATEWAY_BITS: u32 = 0x0002;
 /// kernel writes.
 #[inline(never)]
 fn route_fields(line: &str) -> Option<Vec<&str>> {
-    let f: Vec<&str> = line.split_whitespace().collect();
+    let f: Vec<&str> = line.split_ascii_whitespace().collect();
     (f.len() >= 11).then_some(f)
 }
 
@@ -334,10 +334,7 @@ fn modify_route6_inner(sock: RawFd, add: bool, dst: Ipv6Addr, prefix: u8) -> cra
 fn ioctl_error(add: bool, dst: &dyn std::fmt::Display, prefix: u8) -> crate::Error {
     let os = io::Error::last_os_error();
     let op = if add { "SIOCADDRT" } else { "SIOCDELRT" };
-    Box::new(io::Error::new(
-        os.kind(),
-        format!("{op} {dst}/{prefix}: {os}"),
-    ))
+    crate::secret::io_error(os.kind(), format!("{op} {dst}/{prefix}: {os}")).into()
 }
 
 #[cfg(test)]

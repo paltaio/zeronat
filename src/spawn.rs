@@ -292,7 +292,7 @@ impl Command {
 
     fn spawn_with(&mut self, default: &Stdio, limit: Option<Deadline<'_>>) -> io::Result<Child> {
         if self.saw_nul {
-            return Err(io::Error::new(
+            return Err(crate::secret::io_error(
                 io::ErrorKind::InvalidInput,
                 "nul byte found in provided data",
             ));
@@ -386,7 +386,7 @@ impl Command {
                     // SAFETY: the successful query initialized old.
                     let old = old.assume_init();
                     if old.sa_sigaction == libc::SIG_IGN || old.sa_flags & libc::SA_NOCLDWAIT != 0 {
-                        return Err(io::Error::new(
+                        return Err(crate::secret::io_error(
                             io::ErrorKind::Unsupported,
                             "cannot track process-group lifetime while SIGCHLD auto-reaps children",
                         ));
@@ -452,7 +452,7 @@ impl Child {
                 } else {
                     io::ErrorKind::TimedOut
                 };
-                Err(io::Error::new(
+                Err(crate::secret::io_error(
                     kind,
                     format!("failed to reap child {pid} after {err}: {reap_err}"),
                 ))

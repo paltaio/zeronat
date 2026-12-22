@@ -495,7 +495,7 @@ impl App {
             return;
         };
         let proto = *proto;
-        let bind_ip = if bind.trim().is_empty() {
+        let bind_ip = if bind.trim_ascii().is_empty() {
             Ipv4Addr::UNSPECIFIED
         } else {
             match bind.parse::<Ipv4Addr>() {

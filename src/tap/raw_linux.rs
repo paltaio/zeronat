@@ -1,6 +1,6 @@
 //! Linux Ethernet packet I/O and startup MAC exclusions.
 
-use std::collections::{HashMap, HashSet};
+use crate::map::{HashMap, HashSet};
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -195,7 +195,7 @@ fn enumerate_bridges(
             return Ok(Some(indices));
         }
         if cap == MAX_INDICES {
-            return Err(io::Error::other("bridge enumeration exceeded limit"));
+            return Err(crate::secret::io_other("bridge enumeration exceeded limit"));
         }
         cap = (cap * 2).min(MAX_INDICES);
     }
@@ -243,7 +243,7 @@ fn classify_bridge_with(
         }
     }
     let message = format!("cannot verify whether {iface} is a bridge");
-    Err(io::Error::other(message))
+    Err(crate::secret::io_other(message))
 }
 
 pub fn is_bridge_interface(iface: &str, link_info_kind: Option<&str>) -> bool {
@@ -298,7 +298,7 @@ const LINK_HEADER: usize = 16;
 const NEIGH_HEADER: usize = 12;
 
 fn invalid_dump() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid netlink dump")
+    crate::secret::io_error(io::ErrorKind::InvalidData, "invalid netlink dump")
 }
 
 fn bytes<const N: usize>(data: &[u8]) -> io::Result<[u8; N]> {
@@ -461,7 +461,7 @@ fn netlink_dump<T: Default>(
             }
         }
     }
-    Err(io::Error::other(
+    Err(crate::secret::io_other(
         "netlink dump interrupted after three retries",
     ))
 }
@@ -627,7 +627,7 @@ fn read_fdb_netlink(
 fn fdb_fallback(ioctl_err: io::Error, snapshot: (Vec<Mac>, bool)) -> io::Result<Vec<Mac>> {
     let (entries, saw_bridge) = snapshot;
     if !saw_bridge {
-        return Err(io::Error::other(format!(
+        return Err(crate::secret::io_other(format!(
             "ioctl failed ({ioctl_err}), FDB snapshot could not be verified by netlink"
         )));
     }
@@ -656,7 +656,7 @@ fn read_sysfs_master(sysfs_dir: &Path, iface: &str) -> io::Result<Option<String>
     };
     let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
         let message = "invalid sysfs master symlink";
-        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        return Err(crate::secret::io_error(io::ErrorKind::InvalidData, message));
     };
     Ok(Some(name.to_owned()))
 }
@@ -1042,7 +1042,7 @@ impl RawPacket {
         let link = self
             .link
             .lock()
-            .map_err(|_| io::Error::other("link state poisoned"))?;
+            .map_err(|_| crate::secret::io_other("link state poisoned"))?;
         if *link == LinkState::Fatal {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }

@@ -80,44 +80,40 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
     if last {
         v[14] = !v[14];
     }
-    macro_rules! g {
-        ($a:literal, $b:literal, $c:literal, $d:literal, $x:expr, $y:expr) => {
-            v[$a] = v[$a].wrapping_add(v[$b]).wrapping_add($x);
-            v[$d] = (v[$d] ^ v[$a]).rotate_right(16);
-            v[$c] = v[$c].wrapping_add(v[$d]);
-            v[$b] = (v[$b] ^ v[$c]).rotate_right(12);
-            v[$a] = v[$a].wrapping_add(v[$b]).wrapping_add($y);
-            v[$d] = (v[$d] ^ v[$a]).rotate_right(8);
-            v[$c] = v[$c].wrapping_add(v[$d]);
-            v[$b] = (v[$b] ^ v[$c]).rotate_right(7);
-        };
+    static SIGMA: [u64; 10] = [
+        0xFEDC_BA98_7654_3210,
+        0x357B_20C1_6DF9_84AE,
+        0x4917_63EA_DF25_0C8B,
+        0x8F04_A562_EBCD_1397,
+        0xD386_CB1E_FA42_7509,
+        0x91EF_57D4_38B0_A6C2,
+        0xB829_3670_A4DE_F15C,
+        0xA268_4F05_931C_E7BD,
+        0x5A41_7D2C_803B_9EF6,
+        0x0DC3_E9BF_5167_482A,
+    ];
+    static QUADS: [[u8; 4]; 8] = [
+        [0, 4, 8, 12],
+        [1, 5, 9, 13],
+        [2, 6, 10, 14],
+        [3, 7, 11, 15],
+        [0, 5, 10, 15],
+        [1, 6, 11, 12],
+        [2, 7, 8, 13],
+        [3, 4, 9, 14],
+    ];
+    for mut s in SIGMA {
+        for q in &QUADS {
+            let [a, b, c, d] = q.map(|x| x as usize & 15);
+            for (r1, r2) in [(16, 12), (8, 7)] {
+                v[a] = v[a].wrapping_add(v[b]).wrapping_add(m[s as usize & 15]);
+                s >>= 4;
+                v[d] = (v[d] ^ v[a]).rotate_right(r1);
+                v[c] = v[c].wrapping_add(v[d]);
+                v[b] = (v[b] ^ v[c]).rotate_right(r2);
+            }
+        }
     }
-    macro_rules! round {
-        ($($i:literal),*) => { round_words!([$($i),*]) };
-    }
-    macro_rules! round_words {
-        ([$m0:literal, $m1:literal, $m2:literal, $m3:literal, $m4:literal, $m5:literal, $m6:literal, $m7:literal,
-          $m8:literal, $m9:literal, $m10:literal, $m11:literal, $m12:literal, $m13:literal, $m14:literal, $m15:literal]) => {
-            g!(0, 4, 8, 12, m[$m0], m[$m1]);
-            g!(1, 5, 9, 13, m[$m2], m[$m3]);
-            g!(2, 6, 10, 14, m[$m4], m[$m5]);
-            g!(3, 7, 11, 15, m[$m6], m[$m7]);
-            g!(0, 5, 10, 15, m[$m8], m[$m9]);
-            g!(1, 6, 11, 12, m[$m10], m[$m11]);
-            g!(2, 7, 8, 13, m[$m12], m[$m13]);
-            g!(3, 4, 9, 14, m[$m14], m[$m15]);
-        };
-    }
-    round!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    round!(14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3);
-    round!(11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4);
-    round!(7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8);
-    round!(9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13);
-    round!(2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9);
-    round!(12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11);
-    round!(13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10);
-    round!(6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5);
-    round!(10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0);
     for i in 0..8 {
         h[i] ^= v[i] ^ v[i + 8];
     }
@@ -167,6 +163,208 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         acc |= std::hint::black_box(x ^ y);
     }
     acc == 0
+}
+
+fn pad_and_feed(parts: &[&[u8]], big_endian_len: bool, mut block_fn: impl FnMut(&[u8; 64])) {
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut total = 0u64;
+    for &p in parts {
+        total += p.len() as u64;
+        let mut s = p;
+        while !s.is_empty() {
+            let n = s.len().min(64 - len);
+            buf[len..len + n].copy_from_slice(&s[..n]);
+            len += n;
+            s = &s[n..];
+            if len == 64 {
+                block_fn(&buf);
+                len = 0;
+            }
+        }
+    }
+    buf[len] = 0x80;
+    len += 1;
+    if len > 56 {
+        buf[len..].fill(0);
+        block_fn(&buf);
+        len = 0;
+    }
+    buf[len..56].fill(0);
+    let bits = total.wrapping_mul(8);
+    buf[56..64].copy_from_slice(&if big_endian_len {
+        bits.to_be_bytes()
+    } else {
+        bits.to_le_bytes()
+    });
+    block_fn(&buf);
+}
+
+/// MD5 (RFC 1321) over the concatenation of `parts`. Used only for CHAP-MD5.
+#[inline(never)]
+pub fn md5(parts: &[&[u8]]) -> [u8; 16] {
+    static K: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    static S: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
+    let mut h = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    pad_and_feed(parts, false, |block| {
+        let mut m = [0u32; 16];
+        for (w, b) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+            *w = u32::from_le_bytes(*b);
+        }
+        let [mut a, mut b, mut c, mut d] = h;
+        for (i, &k) in K.iter().enumerate() {
+            let (f, g) = match i >> 4 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) & 15),
+                2 => (b ^ c ^ d, (3 * i + 5) & 15),
+                _ => (c ^ (b | !d), (7 * i) & 15),
+            };
+            let s = S[i >> 4][i & 3];
+            let next_b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(k)
+                    .wrapping_add(m[g])
+                    .rotate_left(s),
+            );
+            a = d;
+            d = c;
+            c = b;
+            b = next_b;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d]) {
+            *x = x.wrapping_add(y);
+        }
+    });
+    let mut out = [0u8; 16];
+    for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *o = w.to_le_bytes();
+    }
+    out
+}
+
+/// SHA-1 (RFC 3174) over the concatenation of `parts`. Used only for BEP44 keys.
+#[cfg(feature = "dht")]
+#[inline(never)]
+pub fn sha1(parts: &[&[u8]]) -> [u8; 20] {
+    let mut h = [
+        0x6745_2301u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    pad_and_feed(parts, true, |block| {
+        let mut w = [0u32; 16];
+        for (dst, b) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for i in 0..80usize {
+            let wi = if i < 16 {
+                w[i]
+            } else {
+                let v = (w[(i + 13) & 15] ^ w[(i + 8) & 15] ^ w[(i + 2) & 15] ^ w[i & 15])
+                    .rotate_left(1);
+                w[i & 15] = v;
+                v
+            };
+            let (f, k) = match i / 20 {
+                0 => ((b & c) | (!b & d), 0x5a82_7999u32),
+                1 => (b ^ c ^ d, 0x6ed9_eba1),
+                2 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    });
+    let mut out = [0u8; 20];
+    for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *o = w.to_be_bytes();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -257,5 +455,42 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
         assert!(ct_eq(b"", b""));
+    }
+
+    #[test]
+    fn md5_rfc1321_vectors() {
+        assert_eq!(hex(&md5(&[])), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(&[b"abc"])), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(&md5(&[
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                b"abcdefghijklmnopqrstuvwxyz0123456789"
+            ])),
+            "d174ab98d277d9f5a5611c2c9f419d9f"
+        );
+        // 56-byte input forces a second padding block.
+        assert_eq!(
+            hex(&md5(&[
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            ])),
+            "8215ef0796a20bcaaae116d3876c664a"
+        );
+    }
+
+    #[cfg(feature = "dht")]
+    #[test]
+    fn sha1_rfc3174_vectors() {
+        assert_eq!(hex(&sha1(&[])), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(&sha1(&[b"abc"])),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(&sha1(&[
+                b"abcdbcdecdefdefgefghfghighijhijk",
+                b"ijkljklmklmnlmnomnopnopq"
+            ])),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
     }
 }

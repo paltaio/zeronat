@@ -6,7 +6,7 @@
 //! serves whatever pairs the server forms against its announced bit. Both end
 //! at an inner session over the path the pair settled on, direct or relayed.
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -847,7 +847,7 @@ async fn provider_slot(
     // Where a pair hands its session over once the handshake settles. An
     // exclusive slot sees one at a time: the hold rides along, so a second is
     // refused before it has a session to hand over.
-    let (served_tx, mut served_rx) = mpsc::channel::<ServedPair>(1);
+    let (served_tx, mut served_rx) = crate::sync::mpsc_channel::<ServedPair>(1);
     let owner = adapter.map(|adapter| AdapterOwner {
         served: served_tx,
         health: Arc::new(AdapterHealth::new(adapter.kind())),
@@ -1200,7 +1200,7 @@ struct PairOwner {
 /// between pairs.
 #[derive(Clone)]
 struct AdapterOwner {
-    served: mpsc::Sender<ServedPair>,
+    served: crate::sync::BoxTx<ServedPair>,
     adapter: ProviderAdapter,
     secret: String,
     health: Arc<AdapterHealth>,

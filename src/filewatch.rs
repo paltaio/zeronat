@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::Semaphore;
 
 type Stamp = Option<(SystemTime, u64, [u8; 32])>;
 
@@ -20,7 +20,7 @@ pub(crate) struct FileWatch {
     #[cfg(target_os = "linux")]
     inotify: Option<inotify::Watch>,
     stamp: Stamp,
-    check: Option<oneshot::Receiver<Stamp>>,
+    check: Option<crate::sync::OneshotRx<Stamp>>,
     #[cfg(test)]
     pub(crate) before_stamp: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -101,19 +101,18 @@ impl FileWatch {
         if self.check.is_none() {
             let permit = CHECKS.acquire().await.ok()?;
             let path = self.path.clone();
-            let (done, check) = oneshot::channel();
+            let (done, check) = crate::sync::oneshot_channel();
             #[cfg(test)]
             let before_stamp = self.before_stamp.take();
-            std::thread::Builder::new()
-                .spawn(move || {
-                    let _permit = permit;
-                    #[cfg(test)]
-                    if let Some(before_stamp) = before_stamp {
-                        before_stamp();
-                    }
-                    let _ = done.send(stamp(&path));
-                })
-                .ok()?;
+            crate::spawn_thread(move || {
+                let _permit = permit;
+                #[cfg(test)]
+                if let Some(before_stamp) = before_stamp {
+                    before_stamp();
+                }
+                let _ = done.send(stamp(&path));
+            })
+            .ok()?;
             self.check = Some(check);
         }
         let result = self.check.as_mut()?.await;
@@ -240,7 +239,7 @@ mod inotify {
             let raw = buf.get(at + HEADER..at + HEADER + len).unwrap_or(&[]);
             let event_name = raw.split(|&b| b == 0).next().unwrap_or(&[]);
             if mask & libc::IN_IGNORED != 0 {
-                return Err(io::Error::other("the watched directory is gone"));
+                return Err(crate::secret::io_other("the watched directory is gone"));
             }
             hit |= mask & libc::IN_Q_OVERFLOW != 0 || event_name == name;
             at += HEADER + len;

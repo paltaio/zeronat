@@ -4,7 +4,6 @@ use crate::proto::{
 };
 use crate::Result;
 use std::net::Ipv4Addr;
-use tokio::net::TcpStream;
 
 /// Where the installer writes the deployment env file. `admin` reads its
 /// `ZERONAT_ADMIN_SECRET`, or derives one from its `ZERONAT_SEED`, as the
@@ -164,7 +163,7 @@ pub fn listener_key(spec: &str, bind: Option<&str>) -> Result<(Ipv4Addr, Proto, 
 /// One admin round trip: connect, handshake, hello in `mode`, the request if
 /// any, and the server's one reply.
 async fn exchange(server: &str, psk: &[u8; 32], mode: u8, req: Option<Msg>) -> Result<Msg> {
-    let sock = TcpStream::connect(server).await?;
+    let sock = crate::sync::connect_tcp_str(server).await?;
     sock.set_nodelay(true).ok();
     let (mut r, mut w) =
         crate::noise::client_handshake_remote(sock, psk, crate::noise::AuthRole::Admin).await?;
@@ -416,55 +415,39 @@ pub(crate) fn strip_ctrl(s: &str) -> String {
 /// Human-readable byte count for the fleet view, e.g. "1.5 MB".
 pub(crate) fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if n < 1024 {
-        return cat(&[&num(n), " B"]);
-    }
-    let mut v = n as f64;
-    let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
-        unit += 1;
-    }
-    cat(&[&one_decimal(v), " ", UNITS[unit]])
+    scaled_one_decimal(n, 1024, &UNITS, " ")
 }
 
 /// Compact 1000-based frame count for the fleet view, e.g. "900", "1.2k", "24.0k".
 pub(crate) fn human_count(n: u64) -> String {
     const UNITS: [&str; 4] = ["", "k", "M", "B"];
-    if n < 1000 {
-        return num(n);
-    }
-    let mut v = n as f64;
-    let mut unit = 0;
-    while v >= 1000.0 && unit < UNITS.len() - 1 {
-        v /= 1000.0;
-        unit += 1;
-    }
-    cat(&[&one_decimal(v), UNITS[unit]])
+    scaled_one_decimal(n, 1000, &UNITS, "")
 }
 
-/// `v` to one decimal place, correctly rounded with ties to even, for
-/// `1.0 <= v < 2^63`.
-fn one_decimal(v: f64) -> String {
-    let bits = v.to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let mant = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
-    // v = mant * 2^(exp - 1075); ten times that, rounded to an integer.
-    let tenths = match exp - 1075 {
-        e if e >= 0 => (mant << e) * 10,
-        e => {
-            let shift = (-e) as u32;
-            let x = mant * 10;
-            let mut q = x >> shift;
-            let rem = x & ((1u64 << shift) - 1);
-            let half = 1u64 << (shift - 1);
-            if rem > half || (rem == half && q & 1 == 1) {
-                q += 1;
-            }
-            q
-        }
-    };
-    cat(&[&num(tenths / 10), ".", &num(tenths % 10)])
+/// Format `n` in powers of `base` (1024 or 1000) to one decimal place,
+/// rounded ties-to-even, using integer arithmetic only.
+#[inline(never)]
+fn scaled_one_decimal(n: u64, base: u64, units: &[&str], sep: &str) -> String {
+    if n < base {
+        return cat(&[&num(n), sep, units[0]]);
+    }
+    let mut unit = 1usize;
+    let mut scale = base;
+    while unit + 1 < units.len() && n / base >= scale {
+        scale *= base;
+        unit += 1;
+    }
+    let q = n / scale;
+    let r = n % scale;
+    let num10 = r * 10;
+    let frac = num10 / scale;
+    let rem = num10 % scale;
+    let twice = rem * 2;
+    let mut tenths = q * 10 + frac;
+    if twice > scale || (twice == scale && (tenths & 1) == 1) {
+        tenths += 1;
+    }
+    cat(&[&num(tenths / 10), ".", &num(tenths % 10), sep, units[unit]])
 }
 
 /// The announced options for a route's forward, joined from the routed
@@ -744,11 +727,23 @@ mod tests {
     }
 
     #[test]
-    fn one_decimal_matches_fixed_formatting() {
-        for v in [
-            1.0, 1.25, 1.35, 2.5, 9.95, 9.96, 999.95, 1023.99, 1.05, 3.94159,
+    fn human_formatting_matches_fixed_formatting() {
+        for (n, want_bytes, want_count) in [
+            (0, "0 B", "0"),
+            (999, "999 B", "999"),
+            (1000, "1000 B", "1.0k"),
+            (1023, "1023 B", "1.0k"),
+            (1024, "1.0 KB", "1.0k"),
+            (1250, "1.2 KB", "1.2k"),
+            (1350, "1.3 KB", "1.4k"),
+            (9950, "9.7 KB", "10.0k"),
+            (1_048_575, "1024.0 KB", "1.0M"),
+            (1_048_576, "1.0 MB", "1.0M"),
+            (1_073_741_824, "1.0 GB", "1.1B"),
+            (1_099_511_627_776, "1.0 TB", "1099.5B"),
         ] {
-            assert_eq!(one_decimal(v), format!("{v:.1}"), "{v}");
+            assert_eq!(human_bytes(n), want_bytes, "{n}");
+            assert_eq!(human_count(n), want_count, "{n}");
         }
         let mut x: u64 = 0x9e3779b97f4a7c15;
         for _ in 0..200_000 {
@@ -757,6 +752,8 @@ mod tests {
             x ^= x << 17;
             let n = x >> (x % 40);
             assert_eq!(human_bytes(n), reference_bytes(n), "{n}");
+            // Base-1000 division can sit on exact half-tenths where f64 drifts
+            // below .x5; compare against exact rational ties-to-even.
             assert_eq!(human_count(n), reference_count(n), "{n}");
         }
     }
@@ -780,13 +777,19 @@ mod tests {
         if n < 1000 {
             return format!("{n}");
         }
-        let mut v = n as f64;
-        let mut unit = 0;
-        while v >= 1000.0 && unit < UNITS.len() - 1 {
-            v /= 1000.0;
+        let mut scale = 1000u128;
+        let mut unit = 1usize;
+        while unit + 1 < UNITS.len() && (n as u128) >= scale * 1000 {
+            scale *= 1000;
             unit += 1;
         }
-        format!("{v:.1}{}", UNITS[unit])
+        let num = (n as u128) * 10;
+        let mut tenths = num / scale;
+        let rem = num % scale;
+        if rem * 2 > scale || (rem * 2 == scale && tenths % 2 == 1) {
+            tenths += 1;
+        }
+        format!("{}.{}{}", tenths / 10, tenths % 10, UNITS[unit])
     }
 
     #[test]

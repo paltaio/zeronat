@@ -1,16 +1,13 @@
 //! CHAP-MD5 (RFC 1994) for PPPoE authentication.
 //!
-//! PPPoE CHAP authentication uses CHAP-MD5 rather than MS-CHAP, so
-//! this is hand-rolled over the `md-5` crate with no MD4/DES. The Response Value
-//! is `MD5(Identifier ++ Secret ++ Challenge)` (RFC 1994 section 4.1); we reply
-//! with our username in the Name field.
+//! PPPoE CHAP authentication uses CHAP-MD5 rather than MS-CHAP, with no
+//! MD4/DES. The Response Value is `MD5(Identifier ++ Secret ++ Challenge)`
+//! (RFC 1994 section 4.1); we reply with our username in the Name field.
 //!
 //! `handle` parses a raw PPP CHAP payload from the BRAS (untrusted input). Every
 //! field is read with bounds checks; a truncated or oversized packet returns
 //! `Err` and is dropped by the caller. Nothing here panics: the release profile
 //! is panic=abort.
-
-use md5::{Digest, Md5};
 
 /// CHAP packet codes (RFC 1994 section 4).
 pub const CHAP_CHALLENGE: u8 = 1;
@@ -41,11 +38,7 @@ pub enum ChapError {
 ///
 /// `id` is the single Identifier byte copied verbatim from the Challenge packet.
 pub fn chap_md5_response(id: u8, secret: &[u8], challenge: &[u8]) -> [u8; 16] {
-    let mut h = Md5::new();
-    h.update([id]);
-    h.update(secret);
-    h.update(challenge);
-    h.finalize().into()
+    crate::hash::md5(&[&[id], secret, challenge])
 }
 
 /// CHAP authenticator state. Holds only the state enum; the username/secret are

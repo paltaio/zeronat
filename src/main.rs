@@ -51,184 +51,108 @@ static USAGE: &str = "\
 Usage: zeronat <SUBCOMMAND> [OPTIONS]
 
 Subcommands:
-  server   Run on the public host (VPS)
-  client   Run on the host behind CG-NAT
-  admin    Inspect and control topology (interactive on a terminal)
-  derive-client <ID>  Print the env lines that start client ID without the seed
-  upgrade  Fetch the latest release and restart this host's deployment
+  server            Run on the public host
+  client            Run on the host behind CG-NAT
+  admin             Inspect/control server (interactive on a terminal)
+  derive-client <ID>  Print client env lines derived from --seed
+  upgrade           Fetch and apply the latest release
 
 server options:
-  --bind <ADDR>       Address to bind on (default: 0.0.0.0)
+  --bind <ADDR>       Bind IPv4 (default: 0.0.0.0)
   --control <PORT>    Control port (default: 2222)
-  --seed <64-HEX>     Seed for every credential left unset (or env ZERONAT_SEED):
-                      the network secret, the admin secret, the discovery
-                      credential, and the credential of each --client given as
-                      a bare ID. A credential set on its own always wins
-  --secret <64-HEX>   32-byte hex secret (or env ZERONAT_SECRET, or derived from
-                      the seed)
-  --client <ID>[:<64-HEX>]  Authorize a client id and credential (repeatable; or
-                      env ZERONAT_CLIENT_ID and ZERONAT_CLIENT_SECRET). A bare
-                      ID takes its credential from the seed
-  --admin-secret <64-HEX>  Independent remote admin secret (or env
-                      ZERONAT_ADMIN_SECRET, or derived from the seed; remote
-                      admin is disabled when none is set)
-  --id <ID>           Server identity label (default: 0)
-  --config <PATH>     Load listeners/routes/identity from a config file
-  --tcp <PORT>        Public TCP port to expose (repeatable)
-  --udp <PORT>        Public UDP port to expose (repeatable)
-  --tun               L3 all-ports mode (Linux only): forward every port except
-                      the control port (and --except) plus ICMP to the client
-  --except <PORT>     Port to keep on the host in --tun mode (repeatable)
-  --exit              Exit mode (requires --tun): masquerade the client's
-                      outbound traffic through this host
-  --exit-iface <IF>   Interface --exit masquerades out of (default: the
-                      default-route interface)
-  --tap <NAME>        L2 bridge mode (Linux only): create/attach this TAP device
+  --seed <64-HEX>     Derive unset credentials (env ZERONAT_SEED)
+  --secret <64-HEX>   Network secret (env ZERONAT_SECRET, or from seed)
+  --client <ID>[:<64-HEX>]  Authorize client (repeatable; env ZERONAT_CLIENT_ID/ZERONAT_CLIENT_SECRET)
+  --admin-secret <64-HEX>   Remote admin secret (env ZERONAT_ADMIN_SECRET, or from seed)
+  --id <ID>           Server label (default: 0)
+  --config <PATH>     Config file path
+  --tcp <PORT>        Expose public TCP port (repeatable)
+  --udp <PORT>        Expose public UDP port (repeatable)
+  --tun               L3 all-ports mode (Linux)
+  --except <PORT>     Keep port on host in --tun mode (repeatable)
+  --exit              Masquerade --tun client traffic out this host
+  --exit-iface <IF>   Masquerade interface (default: default route)
+  --tap <NAME>        L2 TAP bridge mode (Linux)
   --tap-mtu <N>       TAP/TUN MTU (default: 1400; alias --tun-mtu)
-  --bridge <NAME>     Enslave the TAP to this existing bridge
-  --raw-iface <IFACE> Bridge PPPoE on a Linux Ethernet interface
-  --raw-bridge <BRIDGE>  Check the parent bridge for MAC conflicts at startup
-  --raw-ebtables      Block LAN flooding to reserved WAN MACs with ebtables
+  --bridge <NAME>     Enslave TAP to bridge
+  --raw-iface <IF>    Bridge PPPoE on a Linux Ethernet interface
+  --raw-bridge <BR>   Check parent bridge for MAC conflicts at startup
+  --raw-ebtables      Block LAN flooding to leased WAN MACs with ebtables
   --allow-legacy-urandom  Allow /dev/urandom on old Linux without /dev/random
-  --workers <N>       Runtime threads (1 for a single-threaded runtime)
-  --exit-after <SECS> Stop after this many seconds of serving
-  --kcp-window <N>    KCP window in segments for the udp transport (default: 256,
-                      range 32-4096; or env ZERONAT_KCP_WINDOW). Both ends must
-                      set it; raising it lifts the per-connection ceiling on an
-                      uncongested path and lowers throughput on a congested one
-  --server dht        Publish this server's address to the DHT for discovery
-  --discovery <64-HEX>  Discovery credential the DHT record is keyed by (or env
-                      ZERONAT_DISCOVERY_SECRET, or derived from the seed);
-                      required with --server dht
-  --announce-ip <IP>  Public IPv4 to announce (default: auto-detected via DHT)
+  --workers <N>       Runtime threads (1 for single-threaded)
+  --exit-after <SECS> Stop after N seconds
+  --kcp-window <N>    KCP window segments 32-4096 (default: 256; env ZERONAT_KCP_WINDOW)
+  --server dht        Publish address to DHT
+  --discovery <64-HEX>  DHT discovery credential (env ZERONAT_DISCOVERY_SECRET)
+  --announce-ip <IP>  Public IPv4 to announce (default: auto)
   --announce-port <P> Public port to announce (default: control port)
 
 client options:
-  --server <ADDR>     Server control address host:port, or 'dht' to discover via DHT
-  --seed <64-HEX>     Seed for every credential left unset (or env ZERONAT_SEED):
-                      the network secret, the discovery credential, and this
-                      client's credential for --id. A credential set on its own
-                      always wins
-  --secret <64-HEX>   32-byte hex secret (or env ZERONAT_SECRET, or derived from
-                      the seed)
-  --credential <64-HEX>  Client credential (or env ZERONAT_CLIENT_SECRET, or
-                      derived from the seed for --id; defaults to --secret)
-  --discovery <64-HEX>  Discovery credential the server's DHT record is keyed
-                      by (or env ZERONAT_DISCOVERY_SECRET, or derived from the
-                      seed); required with --server dht
-  --id <ID>           Client id. With a seed-derived credential it is sent as-is
-                      and must equal the id in the server's --client entry;
-                      otherwise it is a prefix a host suffix is appended to
-                      (default: short hostname)
-  --config <PATH>     Load servers/forwards/identity from a config file
-  --tcp <SPEC>        Forward TCP: PORT | PORT:LOCALPORT | PORT:HOST:PORT, plus
-                      optional +proxy (send a PROXY protocol v2 header to the
-                      target) and +idle=SECS modifiers (repeatable)
-  --udp <SPEC>        Forward UDP: PORT | PORT:LOCALPORT | PORT:HOST:PORT, plus
-                      an optional +idle=SECS modifier (repeatable)
-  --proxy             Send a PROXY protocol v2 header on every --tcp forward
-  --tun               L3 all-ports mode (Linux only): receive every forwarded
-                      port on local services (bind 0.0.0.0 or the tunnel address)
-  --exit              Exit mode (requires --tun): route this host's IPv4
-                      traffic through the server
-  --exit-strict       Strict exit (requires --exit): delete the default routes
-                      and send IPv6 to loopback while the routes are up; a
-                      crash leaves the host without a default route
-  --kcp-window <N>    KCP window in segments for the udp transport (default: 256,
-                      range 32-4096; or env ZERONAT_KCP_WINDOW). Both ends must
-                      set it; raising it lifts the per-connection ceiling on an
-                      uncongested path and lowers throughput on a congested one
+  --server <ADDR>     Server host:port, or 'dht'
+  --seed <64-HEX>     Derive unset credentials (env ZERONAT_SEED)
+  --secret <64-HEX>   Network secret (env ZERONAT_SECRET, or from seed)
+  --credential <64-HEX>  Client credential (env ZERONAT_CLIENT_SECRET, or from seed)
+  --discovery <64-HEX>   DHT discovery credential (env ZERONAT_DISCOVERY_SECRET)
+  --id <ID>           Client id (default: short hostname)
+  --config <PATH>     Config file path
+  --tcp <SPEC>        Forward TCP: PORT[:[HOST:]LOCAL][+proxy][+idle=SECS] (repeatable)
+  --udp <SPEC>        Forward UDP: PORT[:[HOST:]LOCAL][+idle=SECS] (repeatable)
+  --proxy             Send PROXY v2 header on every --tcp forward
+  --tun               L3 all-ports mode (Linux)
+  --exit              Route IPv4 traffic through server (requires --tun)
+  --exit-strict       Delete default routes and null-route IPv6 (requires --exit)
+  --kcp-window <N>    KCP window segments 32-4096 (default: 256; env ZERONAT_KCP_WINDOW)
   --transport <MODE>  auto|udp|tcp (default: auto)
-  --tap <NAME>        L2 bridge mode (Linux only): create/attach this TAP device
+  --tap <NAME>        L2 TAP bridge mode (Linux)
   --tap-mtu <N>       TAP/TUN MTU (default: 1400; alias --tun-mtu)
-  --bridge <NAME>     Enslave the TAP to this existing bridge
-  --pppoe             In-process PPPoE client (Linux only): dial an ISP PPPoE
-                      line over the tunnel and expose it as a TUN (zppp0)
-  --pppoe-user <U>    PPPoE username (or env ZERONAT_PPPOE_USER)
-  --pppoe-pass-file <P> File (mode 600) holding the PPPoE password (preferred)
-  --pppoe-pass <P>    PPPoE password inline; visible in ps/argv, prefer
-                      --pppoe-pass-file or ZERONAT_PPPOE_PASS
-  --pppoe-service <NAME> PPPoE Service-Name to request (default: any)
-  --pppoe-ac <NAME>   Preferred Access Concentrator name (accepted; AC-name
-                      filtering not yet active)
+  --bridge <NAME>     Enslave TAP to bridge
+  --pppoe             In-process PPPoE client on TUN (Linux)
+  --pppoe-user <U>    PPPoE username (env ZERONAT_PPPOE_USER)
+  --pppoe-pass-file <P>  Mode-600 file with PPPoE password
+  --pppoe-pass <P>    PPPoE password (env ZERONAT_PPPOE_PASS)
+  --pppoe-service <NAME> PPPoE Service-Name (default: any)
+  --pppoe-ac <NAME>   Preferred Access Concentrator name
   --pppoe-tun <NAME>  TUN device name (default: zppp0)
-  --pppoe-mtu <N>     Requested PPP MTU/MRU (default: 1492; capped to tunnel
-                      MTU minus 8)
-  --pppoe-default-route  Route all traffic out zppp0 except the tunnel to the
-                      server; brings on the TCP MSS clamp; reverts on exit
-  --pppoe-no-mss-clamp   Opt out of the MSS clamp that rides with
-                      --pppoe-default-route
-  --pppoe-dns         Apply IPCP-provided DNS to /etc/resolv.conf (fragile under
-                      Docker; the servers are also logged)
+  --pppoe-mtu <N>     PPP MTU/MRU (default: 1492)
+  --pppoe-default-route  Route traffic out zppp0 with TCP MSS clamp
+  --pppoe-no-mss-clamp   Disable TCP MSS clamp with --pppoe-default-route
+  --pppoe-dns         Write IPCP DNS to /etc/resolv.conf
 
 client admin options:
-  (no command)        Open the interactive console on a terminal; prints the
-                      status and exits when piped or redirected
-  show                Print the running client's status and exit
-  select-server <NAME> Switch the active server profile
-  add-server <NAME> <ADDR> [--transport auto|udp|tcp]
-                      Add a server profile; the secret is read from stdin
-  remove-server <NAME> Remove a server profile (the active one is refused)
-  enable-forward <PROTO:PORT>  Enable a forward, e.g. tcp:443
-  disable-forward <PROTO:PORT> Disable a forward without removing it
-  add-forward <PROTO:SPEC>  Add an enabled forward; SPEC as in --tcp/--udp,
-                      e.g. tcp:443:10.0.0.5:8443+proxy+idle=600
-  remove-forward <PROTO:PORT>  Remove a forward, e.g. tcp:443
-  connect [NAME]      Leave offline mode and bring up the boot session body
-  disconnect          Tear the session down; nothing dials until connect
-  spawn-pppoe <NAME>  Bring up the named PPPoE session
-  stop-pppoe <NAME>   Stop the named PPPoE session and return to the base mode
+  (no command)        Interactive console (or status when piped)
+  show | connect [NAME] | disconnect
+  select-server <NAME> | remove-server <NAME>
+  add-server <NAME> <ADDR> [--transport auto|udp|tcp]  (secret on stdin)
+  add-forward <PROTO:SPEC> | remove-forward <PROTO:PORT>
+  enable-forward <PROTO:PORT> | disable-forward <PROTO:PORT>
+  spawn-pppoe <NAME> | stop-pppoe <NAME>
   attach-peer <PEER-ID> [--dev <NAME>] [--exit] [--exit-strict]
-                      Exit through the named peer; --exit routes this host's
-                      IPv4 traffic through the pair
   attach-provider exit|segment [<NAME>]
-                      Serve a capability to peers; NAME is the masquerade
-                      interface for exit (default: the default-route one) and
-                      the bridge for segment, which is required
-  detach-peer <PEER-ID>     Remove the consumer slot exiting through that peer
-  detach-provider exit|segment  Stop providing a capability; its pairs go down
-  --socket <PATH>     Admin socket path (default: /run/zeronat/client.sock,
-                      else $XDG_RUNTIME_DIR/zeronat/client.sock)
+  detach-peer <PEER-ID> | detach-provider exit|segment
+  --socket <PATH>     Admin socket (default: /run/zeronat/client.sock)
 
 admin options:
-  (no command)        Open the interactive console on a terminal; prints the
-                      status and exits when piped or redirected
-  show                Print the server's current topology and exit
-  add-listener <PROTO:PORT> [--bind <IP>]
-                      Open a public port, e.g. tcp:443 (bind default: 0.0.0.0)
-  remove-listener <PROTO:PORT> [--bind <IP>]
-                      Close a public port; a port set by --tcp/--udp is refused
-  set-route <PROTO:PORT> <CLIENT-ID> [--bind <IP>]
-                      Send the port's new connections to that client
-  clear-route <PROTO:PORT> [--bind <IP>]
-                      Remove the port's route
-  add-client <ID> [--generate | --derive]
-                      Authorize a client; the credential is read from stdin,
-                      generated and printed (--generate), or derived from the
-                      server's seed (--derive)
+  (no command)        Interactive console (or status when piped)
+  show
+  add-listener <PROTO:PORT> [--bind <IP>] | remove-listener <PROTO:PORT> [--bind <IP>]
+  set-route <PROTO:PORT> <CLIENT-ID> [--bind <IP>] | clear-route <PROTO:PORT> [--bind <IP>]
+  add-client <ID> [--generate | --derive]  (secret on stdin otherwise)
   set-client-secret <ID> [--generate | --derive]
-                      Replace a client's credential, taken as for add-client;
-                      its live session is dropped
-  remove-client <ID>  Revoke a client and drop its live session
-  disconnect <ID>     Drop a client's live session; it may reconnect
-  --server <ADDR>     Server control address host:port
-  --secret <64-HEX>   32-byte admin secret (or env ZERONAT_ADMIN_SECRET, or
-                      derived from env ZERONAT_SEED, or either one read from
-                      /etc/zeronat/.env)
+  remove-client <ID> | disconnect <ID>
+  --server <ADDR>     Server control host:port
+  --secret <64-HEX>   Admin secret (env ZERONAT_ADMIN_SECRET, ZERONAT_SEED, or /etc/zeronat/.env)
 
 derive-client options:
-  <ID>                The client id, as the server lists it under --client.
-                      Prints ZERONAT_SECRET and ZERONAT_CLIENT_SECRET
-  --seed <64-HEX>     The seed (or env ZERONAT_SEED)
-  --dht               Also print ZERONAT_DISCOVERY_SECRET, for a client that
-                      runs with --server dht
+  <ID>                Client id (prints ZERONAT_SECRET and ZERONAT_CLIENT_SECRET)
+  --seed <64-HEX>     Seed (env ZERONAT_SEED)
+  --dht               Also print ZERONAT_DISCOVERY_SECRET
 
 upgrade options:
-  --check             Report whether a newer release exists, without applying it
+  --check             Check for a newer release without applying it
 
 Options:
   -h, --help          Print this help and exit
-  -V, --version       Print the version and exit
+  -V, --version       Print version and exit
 ";
 
 struct ClientArgs {

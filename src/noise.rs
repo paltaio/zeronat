@@ -1,12 +1,10 @@
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::sync::Mutex;
 
 use crate::hash::{blake2s, ct_eq, hmac_blake2s};
 use crate::{Error, Result};
-use chacha20poly1305::aead::AeadInPlace;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
+use zeronat_crypto::{x25519, X25519_BASEPOINT_BYTES};
 
 const PATTERN: &[u8] = b"Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 const XX_PATTERN: &[u8] = b"Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -241,35 +239,26 @@ fn hkdf(ck: &[u8; HASHLEN], ikm: &[u8], n: usize) -> [[u8; HASHLEN]; 3] {
     out
 }
 
-/// Encode a Noise 96-bit nonce: 4 zero bytes then the counter in little-endian.
-fn aead_nonce(n: u64) -> Nonce {
-    let mut nonce = [0u8; 12];
-    nonce[4..].copy_from_slice(&n.to_le_bytes());
-    Nonce::from(nonce)
-}
-
 /// Encrypt `buf` in place under nonce `n` and return the tag that follows the
 /// ciphertext on the wire.
-#[inline(never)]
 fn aead_seal(key: &[u8; 32], n: u64, ad: &[u8], buf: &mut [u8]) -> [u8; TAGLEN] {
-    ChaCha20Poly1305::new(key.into())
-        .encrypt_in_place_detached(&aead_nonce(n), ad, buf)
-        .expect("chacha20poly1305 encrypt is infallible for valid sizes")
-        .into()
+    zeronat_hot::aead_seal(key, n, ad, buf)
 }
 
 /// Authenticate and decrypt `ct` (ciphertext followed by its tag) in place; the
 /// plaintext is the leading `ct.len() - TAGLEN` bytes.
-#[inline(never)]
 fn aead_open<'a>(key: &[u8; 32], n: u64, ad: &[u8], ct: &'a mut [u8]) -> Result<&'a [u8]> {
     let split = ct
         .len()
         .checked_sub(TAGLEN)
         .ok_or("aead authentication failed")?;
     let (body, tag) = ct.split_at_mut(split);
-    ChaCha20Poly1305::new(key.into())
-        .decrypt_in_place_detached(&aead_nonce(n), ad, body, Tag::from_slice(tag))
+    let tag: &[u8; TAGLEN] = (&*tag)
+        .try_into()
         .map_err(|_| -> Error { "aead authentication failed".into() })?;
+    if !zeronat_hot::aead_open(key, n, ad, body, tag) {
+        return Err("aead authentication failed".into());
+    }
     Ok(body)
 }
 
@@ -651,22 +640,28 @@ async fn stateless_initiator(
     Ok((StatelessNoise::from_keys(keys), reply))
 }
 
-pub async fn client_handshake<S>(stream: S, psk: &[u8; 32]) -> Result<Noise>
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub fn client_handshake<'a, S>(stream: S, psk: &'a [u8; 32]) -> BoxFut<'a, Result<Noise>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    crate::client::boxed(stream_initiator(Box::new(stream), psk, None)).await
+    crate::client::boxed(stream_initiator(Box::new(stream), psk, None))
 }
 
-pub async fn server_handshake<S>(stream: S, psk: &[u8; 32]) -> Result<Noise>
+pub fn server_handshake<'a, S>(stream: S, psk: &'a [u8; 32]) -> BoxFut<'a, Result<Noise>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    crate::client::boxed(stream_responder(Box::new(stream), psk, &[])).await
+    crate::client::boxed(stream_responder(Box::new(stream), psk, &[]))
 }
 
 /// Run a remote control-port initiator handshake under one credential role.
-pub async fn client_handshake_remote<S>(stream: S, psk: &[u8; 32], role: AuthRole) -> Result<Noise>
+pub fn client_handshake_remote<'a, S>(
+    stream: S,
+    psk: &'a [u8; 32],
+    role: AuthRole,
+) -> BoxFut<'a, Result<Noise>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -675,19 +670,19 @@ where
         AuthRole::Admin => [0u8; CLIENT_SELECTOR_LEN],
     };
     let preface = role.preface(selector);
-    crate::client::boxed(stream_initiator(Box::new(stream), psk, Some(preface))).await
+    crate::client::boxed(stream_initiator(Box::new(stream), psk, Some(preface)))
 }
 
 /// Read the role preface and complete the handshake with that role's configured key.
-pub async fn server_handshake_remote<S>(
+pub fn server_handshake_remote<'a, S>(
     stream: S,
-    clients: &ClientCredentials,
-    admin_psk: Option<&[u8; 32]>,
-) -> Result<(AuthIdentity, Noise)>
+    clients: &'a ClientCredentials,
+    admin_psk: Option<&'a [u8; 32]>,
+) -> BoxFut<'a, Result<(AuthIdentity, Noise)>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    crate::client::boxed(remote_responder(Box::new(stream), clients, admin_psk)).await
+    crate::client::boxed(remote_responder(Box::new(stream), clients, admin_psk))
 }
 
 async fn remote_responder(
@@ -996,91 +991,122 @@ impl StatelessNoise {
 
 /// Initiator handshake that converts straight to a stateless transport.
 /// The 8-byte `id` rides in the (PSK-encrypted) first handshake message payload.
-pub async fn client_handshake_stateless<S>(
+pub fn client_handshake_stateless<'a, S>(
     stream: S,
-    psk: &[u8; 32],
+    psk: &'a [u8; 32],
     id: u64,
-) -> Result<StatelessNoise>
+) -> BoxFut<'a, Result<StatelessNoise>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (noise, _reply) = client_handshake_stateless_reply(stream, psk, id).await?;
-    Ok(noise)
+    client_handshake_stateless_boxed(Box::new(stream), psk, id)
+}
+
+fn client_handshake_stateless_boxed<'a>(
+    stream: BoxStream,
+    psk: &'a [u8; 32],
+    id: u64,
+) -> BoxFut<'a, Result<StatelessNoise>> {
+    crate::client::boxed(async move {
+        let (noise, _reply) = stateless_initiator(stream, psk, None, &id.to_be_bytes()).await?;
+        Ok(noise)
+    })
 }
 
 /// Initiator handshake for a claim over a setup conv: probe, relay leg, UDP
 /// forward, or bridge. The credential-selector preface names the client
 /// credential the handshake is keyed by, so the responder learns which client
 /// is claiming `id` before any claim state is touched.
-pub async fn client_handshake_stateless_claim<S>(
+pub fn client_handshake_stateless_claim<'a, S>(
     stream: S,
-    credential_psk: &[u8; 32],
+    credential_psk: &'a [u8; 32],
     id: u64,
-    capability: &crate::proto::Capability,
-) -> Result<StatelessNoise>
+    capability: &'a crate::proto::Capability,
+) -> BoxFut<'a, Result<StatelessNoise>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (noise, _reply) =
-        client_handshake_stateless_claim_reply(stream, credential_psk, id, capability).await?;
-    Ok(noise)
+    client_handshake_stateless_claim_boxed(Box::new(stream), credential_psk, id, capability)
+}
+
+fn client_handshake_stateless_claim_boxed<'a>(
+    stream: BoxStream,
+    credential_psk: &'a [u8; 32],
+    id: u64,
+    capability: &'a crate::proto::Capability,
+) -> BoxFut<'a, Result<StatelessNoise>> {
+    crate::client::boxed(async move {
+        let (noise, _reply) =
+            client_handshake_stateless_claim_reply_boxed(stream, credential_psk, id, capability)
+                .await?;
+        Ok(noise)
+    })
 }
 
 /// Like [`client_handshake_stateless_claim`], also returning the responder's
 /// message-2 payload.
-pub async fn client_handshake_stateless_claim_reply<S>(
+pub fn client_handshake_stateless_claim_reply<'a, S>(
     stream: S,
-    credential_psk: &[u8; 32],
+    credential_psk: &'a [u8; 32],
     id: u64,
-    capability: &crate::proto::Capability,
-) -> Result<(StatelessNoise, Vec<u8>)>
+    capability: &'a crate::proto::Capability,
+) -> BoxFut<'a, Result<(StatelessNoise, Vec<u8>)>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let preface = AuthRole::Client.preface(client_selector(credential_psk));
-    let mut payload = Vec::with_capacity(8 + crate::proto::CAPABILITY_LEN);
-    payload.extend_from_slice(&id.to_be_bytes());
-    payload.extend_from_slice(capability);
-    crate::client::boxed(stateless_initiator(
-        Box::new(stream),
-        credential_psk,
-        Some(preface),
-        &payload,
-    ))
-    .await
+    client_handshake_stateless_claim_reply_boxed(Box::new(stream), credential_psk, id, capability)
+}
+
+fn client_handshake_stateless_claim_reply_boxed<'a>(
+    stream: BoxStream,
+    credential_psk: &'a [u8; 32],
+    id: u64,
+    capability: &'a crate::proto::Capability,
+) -> BoxFut<'a, Result<(StatelessNoise, Vec<u8>)>> {
+    crate::client::boxed(async move {
+        let preface = AuthRole::Client.preface(client_selector(credential_psk));
+        let mut payload = Vec::with_capacity(8 + crate::proto::CAPABILITY_LEN);
+        payload.extend_from_slice(&id.to_be_bytes());
+        payload.extend_from_slice(capability);
+        stateless_initiator(stream, credential_psk, Some(preface), &payload).await
+    })
 }
 
 /// Like [`client_handshake_stateless`], also returning the responder's
 /// message-2 payload.
-pub async fn client_handshake_stateless_reply<S>(
+pub fn client_handshake_stateless_reply<'a, S>(
     stream: S,
-    psk: &[u8; 32],
+    psk: &'a [u8; 32],
     id: u64,
-) -> Result<(StatelessNoise, Vec<u8>)>
+) -> BoxFut<'a, Result<(StatelessNoise, Vec<u8>)>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    crate::client::boxed(stateless_initiator(
-        Box::new(stream),
-        psk,
-        None,
-        &id.to_be_bytes(),
-    ))
-    .await
+    client_handshake_stateless_reply_boxed(Box::new(stream), psk, id)
+}
+
+fn client_handshake_stateless_reply_boxed<'a>(
+    stream: BoxStream,
+    psk: &'a [u8; 32],
+    id: u64,
+) -> BoxFut<'a, Result<(StatelessNoise, Vec<u8>)>> {
+    crate::client::boxed(
+        async move { stateless_initiator(stream, psk, None, &id.to_be_bytes()).await },
+    )
 }
 
 /// Responder handshake; returns the peer's `id` and the stateless transport.
 /// `reply` is sealed into message 2's payload; an initiator that expects no
 /// reply decrypts and discards it.
-pub async fn server_handshake_stateless<S>(
+pub fn server_handshake_stateless<'a, S>(
     stream: S,
-    psk: &[u8; 32],
-    reply: &[u8],
-) -> Result<(u64, StatelessNoise)>
+    psk: &'a [u8; 32],
+    reply: &'a [u8],
+) -> BoxFut<'a, Result<(u64, StatelessNoise)>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    crate::client::boxed(stateless_responder(Box::new(stream), psk, reply)).await
+    crate::client::boxed(stateless_responder(Box::new(stream), psk, reply))
 }
 
 async fn stateless_responder(
@@ -1100,15 +1126,15 @@ async fn stateless_responder(
 /// complete the handshake with that client's credential, and return the
 /// authenticated client id with the claimed `id` and capability. The caller
 /// admits the claim only for the client the credential names.
-pub async fn server_handshake_stateless_claim<S>(
+pub fn server_handshake_stateless_claim<'a, S>(
     stream: S,
-    clients: &ClientCredentials,
-    reply: &[u8],
-) -> Result<(ClientAuth, u64, crate::proto::Capability, StatelessNoise)>
+    clients: &'a ClientCredentials,
+    reply: &'a [u8],
+) -> BoxFut<'a, Result<(ClientAuth, u64, crate::proto::Capability, StatelessNoise)>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    crate::client::boxed(claim_responder(Box::new(stream), clients, reply)).await
+    crate::client::boxed(claim_responder(Box::new(stream), clients, reply))
 }
 
 async fn claim_responder(
@@ -1232,13 +1258,20 @@ mod tests {
         datagram
     }
 
+    fn test_nonce(n: u64) -> chacha20poly1305::Nonce {
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&n.to_le_bytes());
+        chacha20poly1305::Nonce::from(nonce)
+    }
+
     /// The crate's allocating API: the reference the in-place path must match
     /// byte for byte.
     fn crate_encrypt(key: &[u8; 32], n: u64, ad: &[u8], pt: &[u8]) -> Vec<u8> {
         use chacha20poly1305::aead::Aead;
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
         ChaCha20Poly1305::new(key.into())
             .encrypt(
-                &aead_nonce(n),
+                &test_nonce(n),
                 chacha20poly1305::aead::Payload { msg: pt, aad: ad },
             )
             .unwrap()
@@ -1246,9 +1279,10 @@ mod tests {
 
     fn crate_decrypt(key: &[u8; 32], n: u64, ad: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
         use chacha20poly1305::aead::Aead;
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
         ChaCha20Poly1305::new(key.into())
             .decrypt(
-                &aead_nonce(n),
+                &test_nonce(n),
                 chacha20poly1305::aead::Payload { msg: ct, aad: ad },
             )
             .ok()

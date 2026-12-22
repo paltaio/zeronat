@@ -7623,8 +7623,11 @@ async fn udp_preauth_flood_stays_within_global_budgets() {
                 let Ok(Ok((n, src))) = packet else {
                     break;
                 };
-                if src == server && n > kcp::KCP_OVERHEAD && buf[0] == zeronat::kcp::CLASS_KCP {
-                    accepted.insert((source, kcp::get_conv(&buf[1..n])));
+                if src == server
+                    && n > zeronat::kcp::KCP_OVERHEAD
+                    && buf[0] == zeronat::kcp::CLASS_KCP
+                {
+                    accepted.insert((source, zeronat::kcp::get_conv(&buf[1..n])));
                 }
             }
             accepted
@@ -7712,7 +7715,7 @@ async fn invalid_and_expired_udp_cookies_allocate_no_kcp_state() {
         .expect("valid admission received no KCP reply")
         .unwrap();
     assert_eq!(src, server);
-    assert!(n > kcp::KCP_OVERHEAD);
+    assert!(n > zeronat::kcp::KCP_OVERHEAD);
     assert_eq!(buf[0], zeronat::kcp::CLASS_KCP);
 }
 

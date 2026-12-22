@@ -137,6 +137,36 @@ pub fn check_entropy_readiness(timeout: Duration, cancel: Option<&AtomicBool>) -
     }
 }
 
+struct PlainError(std::borrow::Cow<'static, str>);
+
+impl fmt::Display for PlainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for PlainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PlainError {}
+
+/// Build an `io::Error` carrying a plain text message without pulling in
+/// `Box<dyn Error>::from(String)` or `<str as Debug>::fmt`.
+#[cold]
+#[inline(never)]
+pub fn io_error(kind: io::ErrorKind, msg: impl Into<std::borrow::Cow<'static, str>>) -> io::Error {
+    io::Error::new(kind, PlainError(msg.into()))
+}
+
+#[cold]
+#[inline(never)]
+pub fn io_other(msg: impl Into<std::borrow::Cow<'static, str>>) -> io::Error {
+    io_error(io::ErrorKind::Other, msg)
+}
+
 /// Fill the entire buffer with system randomness.
 ///
 /// # Errors
@@ -149,7 +179,7 @@ pub fn fill_bytes(buf: &mut [u8]) -> io::Result<()> {
     return with_rng(|rng| rng.fill_bytes_with(buf));
     #[cfg(not(target_os = "linux"))]
     {
-        getrandom::getrandom(buf).map_err(|e| io::Error::other(e.to_string()))
+        getrandom::getrandom(buf).map_err(|e| io_other(e.to_string()))
     }
 }
 

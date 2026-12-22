@@ -159,7 +159,7 @@ fn recvmsg(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, O
         return Err(io::Error::last_os_error());
     }
     let src = from_sockaddr(&name).ok_or_else(|| {
-        io::Error::new(
+        crate::secret::io_error(
             io::ErrorKind::InvalidData,
             "unsupported source address family",
         )

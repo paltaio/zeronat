@@ -990,7 +990,7 @@ async fn save(state: &ControlState) -> (bool, String) {
     let path = p.path.clone();
     let cfg = p.cfg.clone();
     let write = p.write.clone();
-    match tokio::task::spawn_blocking(move || {
+    match crate::sync::spawn_blocking(move || {
         let _gate = write.lock().unwrap();
         let text = serialize_client(&cfg.lock().unwrap());
         crate::config::save_atomic(&path, &text)

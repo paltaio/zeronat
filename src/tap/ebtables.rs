@@ -1,6 +1,6 @@
 //! Exclusive raw interface ownership and bridge forwarding rules.
 
-use std::collections::HashSet;
+use crate::map::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -202,7 +202,7 @@ fn parse_listing(
     let malformed = || errf!("incomplete or invalid ebtables filter listing");
     let mut lines = table
         .split_inclusive('\n')
-        .map(|line| (line.trim(), line.len()))
+        .map(|line| (line.trim_ascii(), line.len()))
         .filter(|(line, _)| !line.is_empty())
         .peekable();
     let _ = lines.next_if(|(line, _)| *line == "Bridge table: filter");
@@ -432,7 +432,7 @@ impl EbtablesGuard {
         errf!(
             "ebtables {op} failed ({}): {}{suffix}",
             output.status,
-            stderr.trim()
+            stderr.trim_ascii()
         )
     }
 

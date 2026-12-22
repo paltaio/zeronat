@@ -461,15 +461,19 @@ fn latest_version() -> Result<String> {
         return Err("could not reach the release server to check the latest version".into());
     }
     let url = String::from_utf8_lossy(&out.stdout);
-    version_from_url(&url)
-        .ok_or_else(|| errf!("could not parse the latest release from '{}'", url.trim()))
+    version_from_url(&url).ok_or_else(|| {
+        errf!(
+            "could not parse the latest release from '{}'",
+            url.trim_ascii()
+        )
+    })
 }
 
 /// Pull the version out of a GitHub `releases/latest` redirect target, e.g.
 /// `.../releases/tag/v0.14.0` -> `0.14.0`. None for the unresolved
 /// `.../releases/latest` URL (no tag yet).
 fn version_from_url(url: &str) -> Option<String> {
-    let tag = url.trim().trim_end_matches('/').rsplit('/').next()?;
+    let tag = url.trim_ascii().trim_end_matches('/').rsplit('/').next()?;
     let ver = tag.strip_prefix('v').unwrap_or(tag);
     if ver.chars().next()?.is_ascii_digit() {
         Some(ver.to_string())
@@ -480,7 +484,10 @@ fn version_from_url(url: &str) -> Option<String> {
 
 /// Last whitespace token of a `--version` line, e.g. `zeronat 0.14.0` -> `0.14.0`.
 fn version_token(s: &str) -> String {
-    s.split_whitespace().last().unwrap_or("unknown").to_string()
+    s.split_ascii_whitespace()
+        .last()
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 fn version_newer(latest: &str, current: &str) -> bool {
@@ -509,7 +516,7 @@ fn arch_target() -> Result<&'static str> {
         .arg("-m")
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim_ascii().to_string())
         .unwrap_or_default();
     Ok(match m.as_str() {
         "x86_64" | "amd64" => "x86_64-unknown-linux-musl",
@@ -596,7 +603,7 @@ fn have(cmd: &str) -> bool {
 
 fn errtext(out: &Output) -> String {
     let s = String::from_utf8_lossy(&out.stderr);
-    let s = s.trim();
+    let s = s.trim_ascii();
     if s.is_empty() {
         format!("exit {}", out.status.code().unwrap_or(-1))
     } else {

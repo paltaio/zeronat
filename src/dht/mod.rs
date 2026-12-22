@@ -14,9 +14,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chacha20poly1305::aead::Aead;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use ed25519_dalek::SigningKey;
 use tokio::time::{sleep, Duration, Instant};
 
 use crate::Result;
@@ -39,7 +36,7 @@ const ADDR_VERSION: u8 = 0x02;
 /// DHT identity derived from the discovery credential, shared by the publisher
 /// and every resolver holding that credential.
 pub struct Identity {
-    signing: SigningKey,
+    signing: [u8; 32],
     pubkey: [u8; 32],
     salt: Vec<u8>,
     addr_key: [u8; 32],
@@ -49,8 +46,8 @@ pub struct Identity {
 impl Identity {
     pub fn derive(discovery: &str) -> Result<Self> {
         let discovery = crate::secret::normalize(discovery)?;
-        let signing = SigningKey::from_bytes(&blake(b"zeronat-dht-ed25519-v2", &discovery));
-        let pubkey = signing.verifying_key().to_bytes();
+        let signing = blake(b"zeronat-dht-ed25519-v2", &discovery);
+        let pubkey = zeronat_crypto::ed25519_public_key(&signing);
         let salt = blake(b"zeronat-dht-salt-v2", &discovery)[..20].to_vec();
         let addr_key = blake(b"zeronat-dht-addr-key-v2", &discovery);
         let target = bep44::target(&pubkey, Some(&salt));
@@ -89,35 +86,31 @@ fn seal_addr(key: &[u8; 32], ip: Ipv4Addr, port: u16, seq: i64) -> Vec<u8> {
     pt[1..5].copy_from_slice(&ip.octets());
     pt[5..7].copy_from_slice(&port.to_be_bytes());
     let nonce = seq as u64;
-    let ct = ChaCha20Poly1305::new(key.into())
-        .encrypt(&aead_nonce(nonce), pt.as_ref())
-        .expect("chacha20poly1305 encrypt is infallible for valid sizes");
-    let mut out = Vec::with_capacity(8 + ct.len());
+    let tag = zeronat_hot::aead_seal(key, nonce, &[], &mut pt);
+    let mut out = Vec::with_capacity(8 + pt.len() + tag.len());
     out.extend_from_slice(&nonce.to_be_bytes());
-    out.extend_from_slice(&ct);
+    out.extend_from_slice(&pt);
+    out.extend_from_slice(&tag);
     out
 }
 
 fn open_addr(key: &[u8; 32], v: &[u8]) -> Option<(Ipv4Addr, u16)> {
-    if v.len() < 8 + 16 {
+    if v.len() != 8 + 7 + 16 {
         return None;
     }
     let nonce = u64::from_be_bytes(v[..8].try_into().ok()?);
-    let pt = ChaCha20Poly1305::new(key.into())
-        .decrypt(&aead_nonce(nonce), &v[8..])
-        .ok()?;
-    if pt.len() != 7 || pt[0] != ADDR_VERSION {
+    let mut pt = [0u8; 7];
+    pt.copy_from_slice(&v[8..15]);
+    let tag: [u8; 16] = v[15..31].try_into().ok()?;
+    if !zeronat_hot::aead_open(key, nonce, &[], &mut pt, &tag) {
+        return None;
+    }
+    if pt[0] != ADDR_VERSION {
         return None;
     }
     let ip = Ipv4Addr::new(pt[1], pt[2], pt[3], pt[4]);
     let port = u16::from_be_bytes([pt[5], pt[6]]);
     Some((ip, port))
-}
-
-fn aead_nonce(n: u64) -> Nonce {
-    let mut nonce = [0u8; 12];
-    nonce[4..].copy_from_slice(&n.to_le_bytes());
-    Nonce::from(nonce)
 }
 
 /// The signed, sealed BEP44 record for `ip:port` at `seq`: the value bytes and
@@ -341,7 +334,7 @@ fn seq_file(dir: &Path, id: &Identity) -> PathBuf {
 fn read_seq(path: &Path) -> i64 {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| s.trim().parse().ok())
+        .and_then(|s| s.trim_ascii().parse().ok())
         .unwrap_or(0)
 }
 
@@ -367,7 +360,7 @@ pub fn read_cache(id: &Identity) -> Option<SocketAddr> {
         return None;
     }
     let s = std::fs::read_to_string(path).ok()?;
-    s.trim().parse().ok()
+    s.trim_ascii().parse().ok()
 }
 
 pub fn write_cache(id: &Identity, addr: SocketAddr) {

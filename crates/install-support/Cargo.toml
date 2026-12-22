@@ -6,9 +6,12 @@ license = "MIT"
 publish = false
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false }
-sha2 = { version = "0.10", default-features = false, features = ["std", "force-soft"] }
+zeronat-crypto = { path = "../crypto" }
 zeronat-secret = { path = "../secret" }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false }
+sha2 = { version = "0.10", default-features = false, features = ["std", "force-soft", "force-soft-compact"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

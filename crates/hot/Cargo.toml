@@ -1,0 +1,10 @@
+[package]
+name = "zeronat-hot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+chacha20poly1305 = { version = "0.10", default-features = false }
+kcp = { version = "0.6", default-features = false }

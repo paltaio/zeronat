@@ -48,7 +48,7 @@ pub fn derive_client_id(prefix: Option<&str>) -> String {
 /// hostname. Never random.
 fn machine_suffix() -> String {
     if let Ok(id) = std::fs::read_to_string("/etc/machine-id") {
-        let id = id.trim();
+        let id = id.trim_ascii();
         if id.len() >= 4 {
             return id[id.len() - 4..].to_ascii_lowercase();
         }
@@ -63,11 +63,11 @@ fn machine_suffix() -> String {
 fn short_hostname() -> String {
     let raw = std::env::var("HOSTNAME")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim_ascii().is_empty())
         .or_else(|| {
             std::fs::read_to_string("/etc/hostname")
                 .ok()
-                .and_then(|s| s.split_whitespace().next().map(|t| t.to_string()))
+                .and_then(|s| s.split_ascii_whitespace().next().map(|t| t.to_string()))
         })
         .unwrap_or_else(|| "node".to_string());
 

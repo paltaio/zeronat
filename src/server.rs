@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use crate::map::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use crate::Result;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio::sync::Notify;
-use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 
 use crate::admission::{CookieJar, CLASS_ADMIT, CLASS_HELLO, HELLO_LEN};
@@ -197,22 +199,45 @@ async fn session_cancelled(cancel: &mut watch::Receiver<bool>) {
     let _ = cancel.changed().await;
 }
 
+#[inline(never)]
+async fn until_cancelled_pin(
+    mut fut: std::pin::Pin<&mut (dyn Future<Output = ()> + Send + '_)>,
+    cancel: &mut watch::Receiver<bool>,
+) -> bool {
+    let cancelled = session_cancelled(cancel);
+    tokio::pin!(cancelled);
+    std::future::poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(false);
+        }
+        fut.as_mut().poll(cx).map(|()| true)
+    })
+    .await
+}
+
 /// Drive `fut` until it completes or the session is cancelled: its output, or
 /// `None` once the session is gone. Cancellation is checked first on every
 /// poll, so a cancelled session never runs `fut` again.
-async fn until_cancelled<F: Future>(
+async fn until_cancelled<F: Future + Send>(
     fut: F,
     cancel: &mut watch::Receiver<bool>,
-) -> Option<F::Output> {
-    let cancelled = session_cancelled(cancel);
-    tokio::pin!(fut, cancelled);
-    std::future::poll_fn(|cx| {
-        if cancelled.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        fut.as_mut().poll(cx).map(Some)
-    })
-    .await
+) -> Option<F::Output>
+where
+    F::Output: Send,
+{
+    let mut out = None;
+    let done = {
+        let work = async {
+            out = Some(fut.await);
+        };
+        tokio::pin!(work);
+        until_cancelled_pin(work, cancel).await
+    };
+    if done {
+        out
+    } else {
+        None
+    }
 }
 
 /// A public listener keyed by its bind IP, protocol, and port. The same tuple
@@ -315,7 +340,7 @@ enum RelayState {
     /// Both legs are in and the splice is running. Dropping the sender stops
     /// it, which closes both legs, so invalidating the pair tears the relay
     /// down with it.
-    Spliced { _stop: oneshot::Sender<()> },
+    Spliced { _stop: crate::sync::OneshotTx<()> },
 }
 
 /// One party's claimed relay leg. A stream leg carries one inner frame per
@@ -377,7 +402,7 @@ impl LegWrite {
 /// resolves, then drop both. A dgram leg carries no EOF of its own, so closing
 /// the pair's other leg here is the only way its party learns the relay is
 /// gone.
-async fn splice_relay(a: RelayLeg, b: RelayLeg, stop: oneshot::Receiver<()>) {
+async fn splice_relay(a: RelayLeg, b: RelayLeg, stop: crate::sync::OneshotRx<()>) {
     let (mut a_read, mut a_write) = a.split();
     let (mut b_read, mut b_write) = b.split();
     tokio::select! {
@@ -453,7 +478,7 @@ struct PendingStream {
     client_id: String,
     control_tx: mpsc::Sender<Vec<u8>>,
     capability: Capability,
-    tx: oneshot::Sender<Noise>,
+    tx: crate::sync::OneshotTx<Noise>,
 }
 
 pub(crate) struct Server {
@@ -461,7 +486,8 @@ pub(crate) struct Server {
     ready: Arc<Notify>,
     tasks: crate::tasks::TaskTracker,
     fatal_tx: watch::Sender<Option<String>>,
-    persistence: tokio::sync::Mutex<Option<oneshot::Receiver<Result<config::codec::Generation>>>>,
+    persistence:
+        tokio::sync::Mutex<Option<crate::sync::OneshotRx<Result<config::codec::Generation>>>>,
     save_aborted: Arc<AtomicBool>,
     /// Swapped whole when the config file's `[[clients]]` change; a handshake
     /// takes the table current when it starts.
@@ -572,7 +598,7 @@ impl Server {
         addrs: Option<(SocketAddr, SocketAddr)>,
     ) -> Option<(
         u64,
-        oneshot::Receiver<Noise>,
+        crate::sync::OneshotRx<Noise>,
         Duration,
         watch::Receiver<bool>,
     )> {
@@ -584,7 +610,7 @@ impl Server {
         });
         let id = self.next_id();
         let capability = Self::capability().ok()?;
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = crate::sync::oneshot_channel();
         let cancel = handle.cancel.subscribe();
         if *cancel.borrow() {
             return None;
@@ -1176,7 +1202,7 @@ impl Server {
         match std::mem::replace(&mut relay.state, RelayState::Open) {
             RelayState::Open => relay.state = RelayState::Parked(leg),
             RelayState::Parked(first) => {
-                let (stop_tx, stop_rx) = oneshot::channel();
+                let (stop_tx, stop_rx) = crate::sync::oneshot_channel();
                 let srv = self.clone();
                 self.tasks.spawn(async move {
                     splice_relay(first, leg, stop_rx).await;
@@ -1386,17 +1412,6 @@ pub struct BootedServer {
 
 static SIGNAL_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-#[derive(Debug)]
-struct StartupCancelled;
-
-impl std::fmt::Display for StartupCancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("server startup cancelled")
-    }
-}
-
-impl std::error::Error for StartupCancelled {}
-
 struct Startup {
     epoch: u32,
     cancelled: Arc<AtomicBool>,
@@ -1437,7 +1452,7 @@ impl Startup {
         if self.epoch != SIGNAL_EPOCH.load(Ordering::SeqCst)
             || self.cancelled.load(Ordering::Acquire)
         {
-            return Err(StartupCancelled.into());
+            return Err(crate::Error::cancelled());
         }
         Ok(())
     }
@@ -1448,7 +1463,7 @@ impl Startup {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
         {
-            StartupCancelled.into()
+            crate::Error::cancelled()
         } else {
             error
         }
@@ -1496,7 +1511,7 @@ pub fn install_startup_signals() -> Result<()> {
             // Keep both ends alive even if only the first registration succeeds.
             STARTUP_CANCEL_PIPE
                 .set((reader, writer))
-                .map_err(|_| std::io::Error::other("startup pipe already installed"))?;
+                .map_err(|_| crate::secret::io_other("startup pipe already installed"))?;
             for signal in [libc::SIGINT, libc::SIGTERM] {
                 // SAFETY: write is signal-safe. A full pipe already wakes the reader.
                 unsafe {
@@ -1947,7 +1962,7 @@ pub fn boot(settings: ServerSettings) -> Result<BootedServer> {
 pub async fn run(settings: ServerSettings) -> Result<()> {
     match boot(settings) {
         Ok(server) => server.serve().await,
-        Err(e) if e.downcast_ref::<StartupCancelled>().is_some() => Ok(()),
+        Err(e) if e.is_cancelled() => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -2066,7 +2081,7 @@ async fn accept(
     exit_after: Option<u64>,
 ) -> Result<()> {
     if srv.config_path.is_some() {
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = crate::sync::oneshot_channel();
         srv.reload_clients(Some(tx)).await.map_err(config_error)?;
         let watch = rx.await.map_err(|_| errf!("cannot start config watch"))?;
         srv.tasks.spawn(watch_clients(srv.clone(), watch));
@@ -2865,11 +2880,11 @@ impl Server {
         let text = config::serialize(&next_server);
         let generation = state.generation;
         let mut slot = self.persistence.lock().await;
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = crate::sync::oneshot_channel();
         let aborted = self.save_aborted.clone();
         // Runtime destruction waits for Tokio blocking workers without a deadline.
         // This worker owns only the snapshot and can outlive a timed-out shutdown.
-        std::thread::Builder::new().spawn(move || {
+        crate::spawn_thread(move || {
             let _ = tx.send(config::codec::save_atomic_with_abort(
                 &path,
                 &text,
@@ -3012,7 +3027,7 @@ struct ConfigState {
     server: config::ServerConfig,
     generation: Option<config::codec::Generation>,
     malformed: Option<[u8; 32]>,
-    worker: Option<oneshot::Receiver<config::FileRead>>,
+    worker: Option<crate::sync::OneshotRx<config::FileRead>>,
 }
 
 fn config_error(error: LoadError) -> crate::Error {
@@ -3032,7 +3047,7 @@ impl ConfigState {
     async fn read(
         &mut self,
         path: PathBuf,
-        watch: Option<oneshot::Sender<FileWatch>>,
+        watch: Option<crate::sync::OneshotTx<FileWatch>>,
         shutdown: watch::Receiver<bool>,
         aborted: Arc<AtomicBool>,
     ) -> Result<config::FileRead> {
@@ -3045,8 +3060,8 @@ impl ConfigState {
         static READERS: Semaphore = Semaphore::const_new(16);
         let permit = READERS.acquire().await?;
         let watch = watch.map(|tx| (tx, tokio::runtime::Handle::current()));
-        let (done, worker) = oneshot::channel();
-        std::thread::Builder::new().spawn(move || {
+        let (done, worker) = crate::sync::oneshot_channel();
+        crate::spawn_thread(move || {
             let _permit = permit;
             // Arm the watch before reading so a replacement during startup
             // remains queued. Only watch registration needs the runtime.
@@ -3070,7 +3085,7 @@ impl Server {
     async fn reconcile_locked(
         &self,
         state: &mut ConfigState,
-        watch: Option<oneshot::Sender<FileWatch>>,
+        watch: Option<crate::sync::OneshotTx<FileWatch>>,
     ) -> std::result::Result<(), LoadError> {
         let Some(path) = &self.config_path else {
             return Ok(());
@@ -3124,7 +3139,7 @@ impl Server {
 
     async fn reload_clients(
         &self,
-        watch: Option<oneshot::Sender<FileWatch>>,
+        watch: Option<crate::sync::OneshotTx<FileWatch>>,
     ) -> std::result::Result<(), LoadError> {
         let mut state = self.save_lock.lock().await;
         self.reconcile_locked(&mut state, watch).await
@@ -3460,12 +3475,13 @@ async fn bind_listener(
             proto_name(proto)
         ));
     }
+    let addr = SocketAddr::from((bind_ip, port));
     let bound = match proto {
-        Proto::Tcp => match TcpListener::bind((bind_ip, port)).await {
+        Proto::Tcp => match TcpListener::bind(addr).await {
             Ok(l) => Bound::Tcp(l),
             Err(e) => return Err(bind_error(bind_ip, port, e)),
         },
-        Proto::Udp => match UdpSocket::bind((bind_ip, port)).await {
+        Proto::Udp => match UdpSocket::bind(addr).await {
             Ok(s) => Bound::Udp(s),
             Err(e) => return Err(bind_error(bind_ip, port, e)),
         },
@@ -4732,7 +4748,7 @@ mod tests {
         conflict.control_port = held.local_addr().unwrap().port();
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         let cancelled = boot(conflict).err().unwrap();
-        assert!(cancelled.is::<StartupCancelled>());
+        assert!(cancelled.is_cancelled());
         drop(held);
         {
             let counters = crate::secret::test_hooks::Counters::default();
@@ -4858,9 +4874,9 @@ mod tests {
                 loop {
                     let (n, _) = sock.recv_from(&mut buf).await.unwrap();
                     if buf[0] == crate::kcp::CLASS_KCP
-                        && n > 1 + kcp::KCP_OVERHEAD
+                        && n > 1 + zeronat_hot::KCP_OVERHEAD
                         && buf[1..n]
-                            .chunks(kcp::KCP_OVERHEAD)
+                            .chunks(zeronat_hot::KCP_OVERHEAD)
                             .any(|s| s.get(4) == Some(&81))
                     {
                         break;
@@ -4917,7 +4933,7 @@ mod tests {
             .unwrap();
         // Retain the session past the deadline, even after its owner is aborted.
         let stuck = srv.tasks.track(std::future::pending());
-        let (saved, pending_save) = oneshot::channel();
+        let (saved, pending_save) = crate::sync::oneshot_channel();
         *srv.persistence.lock().await = Some(pending_save);
         let mut stopping = srv.tasks.subscribe();
         let observer = srv.clone();
@@ -6005,7 +6021,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
     async fn client_session_cannot_claim_another_clients_pending_data() {
         let srv = test_server();
         let (victim_tx, _victim_rx) = register_peer_client(&srv, "victim", None);
-        let (tx, _rx) = oneshot::channel();
+        let (tx, _rx) = crate::sync::oneshot_channel();
         let capability = [9; crate::proto::CAPABILITY_LEN];
         srv.pending.lock().unwrap().insert(
             41,
@@ -6950,7 +6966,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         let mut stop = srv.tasks.subscribe();
         srv.tasks.track(async move {
             session_cancelled(&mut stop).await;
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = crate::sync::oneshot_channel();
             *admin.persistence.lock().await = Some(rx);
             assert!(tx.send(Err("late save failed".into())).is_ok());
         });
@@ -6967,7 +6983,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         settings.config_path = Some(path.clone());
         let server = boot(settings).unwrap();
         // The first requester has gone away, leaving a failed write to drain.
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = crate::sync::oneshot_channel();
         let failure =
             config::codec::save_atomic_with_abort(&dir, "", &AtomicBool::new(false), None);
         std::fs::remove_file(config::lock_path(&dir)).unwrap();
@@ -7550,7 +7566,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
             .unwrap();
         assert_eq!(status, PeerStatus::Accepted);
         srv.peer_path("c1", &c1_tx, spliced, PathStatus::Relay);
-        let (stop, _stop_rx) = oneshot::channel();
+        let (stop, _stop_rx) = crate::sync::oneshot_channel();
         {
             let mut pairs = srv.pairs.lock().unwrap();
             let relay = pairs

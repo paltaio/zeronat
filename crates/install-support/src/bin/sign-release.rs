@@ -5,7 +5,7 @@
 
 use std::io::Read;
 
-use ed25519_dalek::{Signer, SigningKey};
+use zeronat_crypto::{ed25519_public_key, ed25519_sign};
 use zeronat_install_support::release::ReleaseManifest;
 
 fn main() {
@@ -19,14 +19,11 @@ fn run() -> Result<(), String> {
     let key_hex = std::env::var("ZERONAT_RELEASE_SIGNING_KEY")
         .map_err(|_| "ZERONAT_RELEASE_SIGNING_KEY is not set".to_string())?;
     let seed = zeronat_secret::decode(key_hex.trim()).map_err(|e| e.to_string())?;
-    let signing = SigningKey::from_bytes(&seed);
+    let pubkey = ed25519_public_key(&seed);
 
     match std::env::args().nth(1).as_deref() {
         Some("--pubkey") => {
-            println!(
-                "{}",
-                zeronat_secret::encode(signing.verifying_key().to_bytes())
-            );
+            println!("{}", zeronat_secret::encode(pubkey));
             return Ok(());
         }
         Some(other) => return Err(format!("unknown option: {other}")),
@@ -38,16 +35,12 @@ fn run() -> Result<(), String> {
         .read_to_end(&mut manifest)
         .map_err(|e| format!("reading the manifest: {e}"))?;
 
-    let signature = signing.sign(&manifest);
+    let signature = ed25519_sign(&seed, &manifest);
     let mut hex = String::with_capacity(128);
-    for byte in signature.to_bytes() {
+    for byte in signature {
         hex.push_str(&format!("{byte:02x}"));
     }
-    ReleaseManifest::verify(
-        &manifest,
-        hex.as_bytes(),
-        &signing.verifying_key().to_bytes(),
-    )?;
+    ReleaseManifest::verify(&manifest, hex.as_bytes(), &pubkey)?;
     println!("{hex}");
     Ok(())
 }

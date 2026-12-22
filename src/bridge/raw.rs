@@ -1,4 +1,5 @@
 use super::{is_group_or_zero, ClientAuth, SwitchDevice, SwitchPort, TapSwitch, MAX_DISPLAY_MACS};
+use crate::map::HashMap;
 use crate::pppoe::discovery::{
     Tags, CODE_PADI, CODE_PADO, CODE_PADR, CODE_PADS, CODE_PADT, TAG_HOST_UNIQ,
 };
@@ -6,7 +7,6 @@ use crate::pppoe::session::{parse_eth_header, CODE_SESSION, ETH_HDR_LEN, PPPOE_H
 use crate::pppoe::{ETHERTYPE_DISCOVERY, ETHERTYPE_SESSION, VER_TYPE};
 use crate::tap::{RawPacket, ReadOutcome, TryTxOutcome, WanMacPool};
 use crate::Result;
-use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

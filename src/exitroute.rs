@@ -548,10 +548,11 @@ eth0\t0050A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
                 return Err("add refused".into());
             }
             if change.add && fault.exists_add == Some(change.dst) {
-                return Err(Box::new(std::io::Error::new(
+                return Err(crate::secret::io_error(
                     std::io::ErrorKind::AlreadyExists,
                     "route exists",
-                )));
+                )
+                .into());
             }
             self.log.borrow_mut().push(change.clone());
             Ok(())

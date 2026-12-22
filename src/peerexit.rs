@@ -83,7 +83,7 @@ pub(crate) async fn serve(session: PeerSession, exit: &PeerExit, secret: &str) -
     // to the guard's own `Drop`, which is synchronous and is what a profile
     // switch's barrier relies on.
     if let Some(guard) = nat {
-        tokio::task::spawn_blocking(move || drop(guard)).await.ok();
+        crate::sync::spawn_blocking(move || drop(guard)).await.ok();
     }
     Ok(())
 }
@@ -92,7 +92,7 @@ pub(crate) async fn serve(session: PeerSession, exit: &PeerExit, secret: &str) -
 /// backend commands, and the slot task driving this adapter has other pairs'
 /// control frames waiting behind it.
 async fn install_nat(plan: NatPlan) -> Option<netfilter::NatGuard> {
-    match tokio::task::spawn_blocking(move || netfilter::install(&plan)).await {
+    match crate::sync::spawn_blocking(move || netfilter::install(&plan)).await {
         Ok(netfilter::Outcome::Installed(guard)) => Some(guard),
         Ok(netfilter::Outcome::Degraded(msg)) => {
             eprint!("{msg}");

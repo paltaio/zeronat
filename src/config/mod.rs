@@ -355,10 +355,13 @@ fn read_startup(path: &Path) -> std::io::Result<Result<StartupConfig>> {
     }
     let (done, writer) = io::pipe()?;
     let path = path.to_owned();
-    let reader = std::thread::Builder::new().spawn(move || {
+    let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let out_slot = out.clone();
+    let reader = crate::spawn_thread(move || {
         // Closing the pipe signals completion even if the reader unwinds.
         let _writer = writer;
-        recover(&path)
+        let value = recover(&path);
+        *out_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
     })?;
     let mut fds = [cancel.as_raw_fd(), done.as_raw_fd()].map(|fd| libc::pollfd {
         fd,
@@ -380,11 +383,16 @@ fn read_startup(path: &Path) -> std::io::Result<Result<StartupConfig>> {
             return Err(error);
         }
         if fds[1].revents & libc::POLLHUP != 0 {
-            return reader
+            reader
                 .join()
-                .map_err(|_| io::Error::other("config reader panicked"));
+                .map_err(|_| crate::secret::io_other("config reader panicked"))?;
+            return out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| crate::secret::io_other("config reader panicked"));
         }
-        return Err(io::Error::other("unexpected startup pipe event"));
+        return Err(crate::secret::io_other("unexpected startup pipe event"));
     }
 }
 

@@ -2,10 +2,11 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kcp::Kcp;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+use zeronat_hot::HotKcp;
+pub use zeronat_hot::{get_conv, KCP_OVERHEAD};
 
 use crate::pktinfo::LocalAddr;
 
@@ -115,13 +116,9 @@ impl Write for ChannelWriter {
     }
 }
 
-fn new_kcp(conv: u32, tx: mpsc::Sender<Outbound>, class: u8) -> Kcp<ChannelWriter> {
-    let mut k = Kcp::new(conv, ChannelWriter { tx, class });
-    k.set_nodelay(true, 10, 2, true);
+fn new_kcp(conv: u32, tx: mpsc::Sender<Outbound>, class: u8) -> HotKcp {
     let window = WINDOW.load(Ordering::Relaxed);
-    k.set_wndsize(window, window);
-    let _ = k.set_mtu(KCP_MTU);
-    k
+    HotKcp::new(conv, Box::new(ChannelWriter { tx, class }), window, KCP_MTU)
 }
 
 /// A packet queued for the socket writer. `back` is the lane its buffer goes
@@ -266,7 +263,7 @@ struct ConvChannels {
     read_tx: mpsc::Sender<Vec<u8>>, // decoded app bytes out (empty Vec => EOF not used; closing the channel signals EOF)
 }
 
-async fn drive_conv(mut kcp: Kcp<ChannelWriter>, mut ch: ConvChannels) {
+async fn drive_conv(mut kcp: HotKcp, mut ch: ConvChannels) {
     let base = Instant::now();
     let now_ms = move || base.elapsed().as_millis() as u32;
     let mut buf = vec![0u8; 65535];
@@ -278,11 +275,11 @@ async fn drive_conv(mut kcp: Kcp<ChannelWriter>, mut ch: ConvChannels) {
 
     loop {
         let now = now_ms();
-        if kcp.update(now).is_err() {
+        if !kcp.update(now) {
             return;
         }
         // Drain all complete messages KCP has reassembled.
-        while let Ok(n) = kcp.recv(&mut buf) {
+        while let Some(n) = kcp.recv(&mut buf) {
             if ch.read_tx.send(buf[..n].to_vec()).await.is_err() {
                 return; // reader gone
             }
@@ -301,14 +298,14 @@ async fn drive_conv(mut kcp: Kcp<ChannelWriter>, mut ch: ConvChannels) {
         tokio::select! {
             pkt = ch.inbound.recv() => match pkt {
                 Some(p) => {
-                    let _ = kcp.input(&p);
+                    kcp.input(&p);
                     ch.inbound.reclaim(p);
                     last_seen = Instant::now();
                 }
                 None => return, // mux dropped this conv
             },
             data = ch.write_rx.recv(), if write_open => match data {
-                Some(d) => { let _ = kcp.send(&d); }
+                Some(d) => { kcp.send(&d); }
                 None => { write_open = false; }
             },
             _ = ch.read_tx.closed(), if reader_open => { reader_open = false; }
@@ -410,7 +407,7 @@ impl AsyncWrite for KcpStream {
     }
 }
 
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -774,7 +771,7 @@ pub(crate) fn can_open_session(datagram: &[u8]) -> bool {
     let Some((&class, rest)) = datagram.split_first() else {
         return false;
     };
-    matches!(class, CLASS_KCP | CLASS_SETUP) && rest.len() >= kcp::KCP_OVERHEAD
+    matches!(class, CLASS_KCP | CLASS_SETUP) && rest.len() >= zeronat_hot::KCP_OVERHEAD
 }
 
 /// Feed one received datagram (already addressed to this session's peer) into the
@@ -801,10 +798,10 @@ fn route_inner(
     let (&class, rest) = datagram.split_first()?;
     match class {
         CLASS_KCP | CLASS_SETUP => {
-            if rest.len() < kcp::KCP_OVERHEAD {
+            if rest.len() < zeronat_hot::KCP_OVERHEAD {
                 return None;
             }
-            let conv = kcp::get_conv(rest);
+            let conv = zeronat_hot::get_conv(rest);
             match session.route_kcp(conv, class, rest, permit) {
                 Some((stream, permit)) if class == CLASS_KCP => Some(Accepted::Stream {
                     conv,
@@ -1010,9 +1007,9 @@ mod tests {
     /// One CLASS_KCP datagram (class byte + minimal KCP header) naming `conv`,
     /// the shape `route` parses on the public control port.
     fn kcp_datagram(conv: u32) -> Vec<u8> {
-        let mut pkt = vec![0u8; 1 + kcp::KCP_OVERHEAD];
+        let mut pkt = vec![0u8; 1 + zeronat_hot::KCP_OVERHEAD];
         pkt[0] = CLASS_KCP;
-        kcp::set_conv(&mut pkt[1..], conv);
+        zeronat_hot::set_conv(&mut pkt[1..], conv);
         pkt
     }
 

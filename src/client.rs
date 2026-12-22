@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -271,8 +271,8 @@ impl SharedForwards {
             Proto::Udp => &mut m.udp,
         };
         match map.entry(fwd.port) {
-            std::collections::hash_map::Entry::Occupied(_) => false,
-            std::collections::hash_map::Entry::Vacant(e) => {
+            crate::map::Entry::Occupied(_) => false,
+            crate::map::Entry::Vacant(e) => {
                 e.insert(ForwardTarget {
                     target: fwd.target,
                     proxy: fwd.proxy,
@@ -712,8 +712,8 @@ impl DialMemo {
             target.discovery.clone(),
         );
         match self.0.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-            std::collections::hash_map::Entry::Vacant(e) => Ok(e.insert(DialState {
+            crate::map::Entry::Occupied(e) => Ok(e.into_mut()),
+            crate::map::Entry::Vacant(e) => Ok(e.insert(DialState {
                 psk: crate::noise::derive_psk(&target.secret),
                 credential_psk: crate::noise::derive_psk(&target.credential),
                 discovery: Discovery::new(&target.addr, target.discovery.as_deref())?,
@@ -1772,31 +1772,35 @@ async fn switchable(active: ActiveTarget, settings: ClientSettings) -> Result<()
             // dropping this future takes the session down with it instead of
             // detaching it (a detached pppoe session would keep the hijacked
             // default route and rewritten resolv.conf applied).
+            let (result_tx, result_rx) = crate::sync::oneshot_channel();
             #[cfg(target_os = "linux")]
             let mut session_task = {
                 let link = link.clone();
-                AbortOnDrop(match body.clone() {
-                    Body::Device(tap) => {
-                        crate::spawn(l2_session(client, L2::Device(tap), try_udp, link))
-                    }
-                    Body::Pppoe(pp) => crate::spawn(l2_session(
-                        client,
-                        L2::Pppoe(pp, ppp.clone()),
-                        try_udp,
-                        link,
-                    )),
-                    Body::Forwards => {
-                        crate::spawn(session(client, try_udp, link, peer_control.clone()))
-                    }
-                })
+                let body = body.clone();
+                let ppp = ppp.clone();
+                let peer_control = peer_control.clone();
+                AbortOnDrop(crate::spawn(async move {
+                    let res = match body {
+                        Body::Device(tap) => {
+                            l2_session(client, L2::Device(tap), try_udp, link).await
+                        }
+                        Body::Pppoe(pp) => {
+                            l2_session(client, L2::Pppoe(pp, ppp), try_udp, link).await
+                        }
+                        Body::Forwards => session(client, try_udp, link, peer_control).await,
+                    };
+                    let _ = result_tx.send(res);
+                }))
             };
             #[cfg(not(target_os = "linux"))]
-            let mut session_task = AbortOnDrop(crate::spawn(session(
-                client,
-                try_udp,
-                link.clone(),
-                peer_control.clone(),
-            )));
+            let mut session_task = {
+                let link = link.clone();
+                let peer_control = peer_control.clone();
+                AbortOnDrop(crate::spawn(async move {
+                    let res = session(client, try_udp, link, peer_control).await;
+                    let _ = result_tx.send(res);
+                }))
+            };
             let joined = tokio::select! {
                 _ = cancel.notified() => None,
                 r = &mut session_task.0 => Some(r),
@@ -1810,7 +1814,9 @@ async fn switchable(active: ActiveTarget, settings: ClientSettings) -> Result<()
                     let _ = (&mut session_task.0).await;
                     break;
                 }
-                Some(Ok(v)) => v,
+                Some(Ok(())) => result_rx
+                    .await
+                    .expect("completed session task sent its outcome"),
                 // The only aborts are the switch arm above (which takes the
                 // None branch) and the guard's drop (which means this future is
                 // gone), so a join error here is a panic in the session body;
@@ -1937,7 +1943,7 @@ async fn l2_session(
 /// Bind a local UDP socket, connect it to the server, start the KCP session, and
 /// spawn the inbound RX pump. Shared by the control and bridge UDP paths.
 async fn udp_connect(client: &Client) -> Result<(Arc<Session>, AbortOnDrop, Arc<Notify>)> {
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let socket = Arc::new(UdpSocket::bind(crate::sync::UNSPECIFIED_V4).await?);
     crate::kcp::fit_datagrams(&socket);
     let server: SocketAddr = client
         .server
@@ -2041,13 +2047,13 @@ pub async fn probe_candidates(
     credential_psk: &[u8; 32],
     (probe_id, probe_capability): (u64, crate::proto::Capability),
 ) -> Result<ProbeSession> {
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let socket = Arc::new(UdpSocket::bind(crate::sync::UNSPECIFIED_V4).await?);
     crate::kcp::fit_datagrams(&socket);
     // The route-source address toward the server: the wildcard-bound probe
     // socket reports 0.0.0.0 as its own address, so a throwaway connected
     // socket learns the ip the kernel picks for that route.
     let local = {
-        let throwaway = UdpSocket::bind("0.0.0.0:0").await?;
+        let throwaway = UdpSocket::bind(crate::sync::UNSPECIFIED_V4).await?;
         throwaway.connect(server).await?;
         SocketAddr::new(throwaway.local_addr()?.ip(), socket.local_addr()?.port())
     };
@@ -2148,7 +2154,7 @@ async fn bridge_lease(
             client_id,
             bridge_capability,
         } => (client_id, bridge_capability),
-        Msg::ClientHelloRefuse => return Err(Box::new(CredentialInUse)),
+        Msg::ClientHelloRefuse => return Err(CredentialInUse.into()),
         _ => return Err("server did not authorize the client session".into()),
     };
     let cancel = cancel.clone();
@@ -2936,7 +2942,7 @@ async fn control_loop(
                 }
                 None
             }
-            Ok(Msg::ClientHelloRefuse) => break Err(Box::new(CredentialInUse)),
+            Ok(Msg::ClientHelloRefuse) => break Err(CredentialInUse.into()),
             Ok(Msg::PeerChallenge { eph_pub, nonce }) => {
                 // The challenge answers this session's announce; the proof
                 // binds the server-authorized client id, which the ordered
@@ -3071,7 +3077,7 @@ async fn connect_local_tcp(
     target: &str,
     proxy_addrs: Option<(SocketAddr, SocketAddr)>,
 ) -> Result<TcpStream> {
-    let mut local = TcpStream::connect(target)
+    let mut local = crate::sync::connect_tcp_str(target)
         .await
         .map_err(|e| -> crate::Error { errf!("connecting to local {target}: {e}") })?;
     if let Some((peer, listener)) = proxy_addrs {
@@ -3088,10 +3094,9 @@ fn proxy_header(peer: SocketAddr, listener: SocketAddr) -> Vec<u8> {
 
 /// A local udp socket connected to `target`.
 async fn connect_local_udp(target: &str) -> Result<UdpSocket> {
-    let local = UdpSocket::bind("0.0.0.0:0").await?;
+    let local = UdpSocket::bind(crate::sync::UNSPECIFIED_V4).await?;
     crate::kcp::fit_datagrams(&local);
-    local
-        .connect(target)
+    crate::sync::connect_udp_str(&local, target)
         .await
         .map_err(|e| -> crate::Error { errf!("connecting to local {target}: {e}") })?;
     Ok(local)

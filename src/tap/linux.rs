@@ -203,7 +203,7 @@ fn net_admin_in_status(status: &str) -> bool {
     status
         .lines()
         .find_map(|line| line.strip_prefix("CapEff:"))
-        .and_then(|bits| u64::from_str_radix(bits.trim(), 16).ok())
+        .and_then(|bits| u64::from_str_radix(bits.trim_ascii(), 16).ok())
         .is_none_or(|caps| caps & (1 << CAP_NET_ADMIN) != 0)
 }
 

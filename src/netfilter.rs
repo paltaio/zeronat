@@ -463,7 +463,7 @@ fn manual_instructions(plan: &NatPlan) -> String {
 /// can restore it on teardown.
 fn enable_ip_forward() -> Result<bool> {
     let was_on = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
-        .map(|s| s.trim() == "1")
+        .map(|s| s.trim_ascii() == "1")
         .unwrap_or(false);
     std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n")
         .map_err(|e| -> crate::Error { errf!("write ip_forward: {e}") })?;
@@ -507,7 +507,7 @@ fn nft_delete_docker_user_rules() {
         let Some(handle) = line
             .rsplit("# handle ")
             .next()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| s.trim_ascii().parse::<u64>().ok())
         else {
             continue;
         };
@@ -604,7 +604,7 @@ fn nft_apply(script: &str) -> Result<()> {
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr)
-            .trim()
+            .trim_ascii()
             .to_string()
             .into())
     }
@@ -642,7 +642,7 @@ fn run(cmd: &str, args: &[&str]) -> Result<()> {
         Err(format!(
             "{cmd} {}: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&out.stderr).trim_ascii()
         )
         .into())
     }

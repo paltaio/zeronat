@@ -4,11 +4,9 @@
 //! signature against the public key embedded at build time, then check each
 //! downloaded artifact against its manifest entry before running it.
 
-use std::collections::HashMap;
 use std::io::Read;
 
-use ed25519_dalek::{Signature, VerifyingKey};
-use sha2::{Digest, Sha256};
+use zeronat_crypto::{ed25519_verify_strict, Sha256};
 
 pub const MANIFEST_NAME: &str = "release.manifest";
 pub const SIGNATURE_NAME: &str = "release.manifest.sig";
@@ -29,7 +27,7 @@ pub fn embedded_public_key() -> Option<[u8; 32]> {
 
 pub struct ReleaseManifest {
     version: String,
-    entries: HashMap<String, ([u8; 32], u64)>,
+    entries: Vec<(String, [u8; 32], u64)>,
 }
 
 impl ReleaseManifest {
@@ -46,14 +44,13 @@ impl ReleaseManifest {
         if signature_hex.len() as u64 > SIGNATURE_LIMIT {
             return Err("the release signature is too large".into());
         }
-        let key = VerifyingKey::from_bytes(public_key)
-            .map_err(|_| "the release public key is invalid".to_string())?;
         let signature_hex = std::str::from_utf8(signature_hex)
             .map_err(|_| "the release signature is malformed".to_string())?;
         let signature = decode_signature(signature_hex.trim_end_matches('\n'))
             .ok_or("the release signature is malformed")?;
-        key.verify_strict(manifest, &signature)
-            .map_err(|_| "the release manifest signature is invalid".to_string())?;
+        if !ed25519_verify_strict(public_key, manifest, &signature) {
+            return Err("the release manifest signature is invalid".to_string());
+        }
         Self::parse(manifest)
     }
 
@@ -74,7 +71,7 @@ impl ReleaseManifest {
             return Err(malformed());
         }
 
-        let mut entries = HashMap::new();
+        let mut entries = Vec::new();
         let mut previous: Option<&str> = None;
         for line in lines {
             let mut fields = line.split(' ');
@@ -104,7 +101,7 @@ impl ReleaseManifest {
                 return Err(malformed());
             }
             previous = Some(name);
-            entries.insert(name.to_string(), (digest, size));
+            entries.push((name.to_string(), digest, size));
         }
         if entries.is_empty() {
             return Err(malformed());
@@ -121,16 +118,20 @@ impl ReleaseManifest {
 
     /// The signed size of a listed artifact, for bounding its download.
     pub fn expected_size(&self, name: &str) -> Option<u64> {
-        self.entries.get(name).map(|(_, size)| *size)
+        self.entries
+            .iter()
+            .find(|(k, _, _)| k == name)
+            .map(|(_, _, size)| *size)
     }
 
     /// Check a downloaded artifact against its manifest entry, reading
     /// `reader` to the end. Refuses an artifact the manifest does not list,
     /// one whose size disagrees, and one whose digest disagrees.
     pub fn verify_artifact(&self, name: &str, mut reader: impl Read) -> Result<(), String> {
-        let (digest, size) = self
+        let (_, digest, size) = self
             .entries
-            .get(name)
+            .iter()
+            .find(|(k, _, _)| k == name)
             .ok_or_else(|| format!("the release manifest has no entry for {name}"))?;
         let mut hasher = Sha256::new();
         let mut remaining = *size;
@@ -148,7 +149,7 @@ impl ReleaseManifest {
             remaining -= n as u64;
             hasher.update(&buf[..n]);
         }
-        if remaining != 0 || hasher.finalize().as_slice() != digest {
+        if remaining != 0 || hasher.finalize() != *digest {
             return Err(format!("{name} does not match the signed release manifest"));
         }
         Ok(())
@@ -170,7 +171,7 @@ fn version_ok(version: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn decode_signature(hex: &str) -> Option<Signature> {
+fn decode_signature(hex: &str) -> Option<[u8; 64]> {
     if hex.len() != 128 {
         return None;
     }
@@ -178,7 +179,7 @@ fn decode_signature(hex: &str) -> Option<Signature> {
     for (out, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
         *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
     }
-    Some(Signature::from_bytes(&bytes))
+    Some(bytes)
 }
 
 fn nibble(value: u8) -> Option<u8> {
@@ -193,6 +194,7 @@ fn nibble(value: u8) -> Option<u8> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
 
     fn test_key() -> (SigningKey, [u8; 32]) {
         let mut seed = [0u8; 32];

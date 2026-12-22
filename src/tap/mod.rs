@@ -23,7 +23,7 @@ pub fn validate_iface_name(name: &str) -> crate::Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
     {
-        return Err(errf!("invalid interface name {name:?}"));
+        return Err(errf!("invalid interface name '{name}'"));
     }
     Ok(())
 }

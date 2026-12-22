@@ -10,7 +10,7 @@ pub use zntui::key::Key;
 /// EOF, a read error, or when the receiver is dropped.
 pub fn reader() -> mpsc::UnboundedReceiver<Key> {
     let (tx, rx) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
+    let _ = crate::spawn_thread(move || {
         use std::io::Read;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 64];

@@ -212,7 +212,7 @@ fn pool_excludes_host_bridge_and_fdb_macs() {
         Ok(())
     })
     .unwrap();
-    let unique = std::collections::HashSet::from(*pool.macs());
+    let unique = crate::map::HashSet::from(*pool.macs());
     assert_eq!(unique.len(), 32);
     assert!(unique.is_disjoint(&excluded));
     assert!(unique.iter().all(|m| m[0] & 3 == 2));

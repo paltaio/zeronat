@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use crate::map::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{watch, Notify};
@@ -116,25 +117,35 @@ impl TaskTracker {
     }
 
     pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        self.spawn_boxed(Box::pin(future))
+    }
+
+    #[inline(never)]
+    fn spawn_boxed(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) -> JoinHandle<()> {
         let mut shutdown = self.subscribe();
-        self.track(async move {
+        self.track_boxed(Box::pin(async move {
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stop| *stop) => {}
                 _ = future => {}
             }
-        })
+        }))
     }
 
     /// For tasks that drive their own shutdown and must finish asynchronous cleanup.
     pub fn track(&self, future: impl Future<Output = ()> + Send + 'static) -> JoinHandle<()> {
+        self.track_boxed(Box::pin(future))
+    }
+
+    #[inline(never)]
+    fn track_boxed(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) -> JoinHandle<()> {
         let outer = self.parent.as_ref().map(Registry::reserve);
         let registration = self.registry.reserve();
         let id = registration.1;
         let parent_id = outer.as_ref().map(|r| r.1);
         // A closed runtime can drop the tuple inside spawn. Drop the future
         // before either registration, with both registry locks released.
-        let mut tracked = (Box::pin(future), registration, outer);
+        let mut tracked = (future, registration, outer);
         let handle = crate::spawn(std::future::poll_fn(move |cx| {
             let (future, ..) = &mut tracked;
             future.as_mut().poll(cx)
