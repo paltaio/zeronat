@@ -3,10 +3,11 @@
 //! to its default in the child, stdio is inherited unless set, and PATH lookup
 //! follows the libc rules.
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, CString, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Output};
@@ -45,6 +46,8 @@ impl From<File> for Stdio {
 
 pub struct Command {
     argv: Vec<CString>,
+    env_remove: Vec<OsString>,
+    keep_fd: Option<RawFd>,
     saw_nul: bool,
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
@@ -63,8 +66,8 @@ const TERM_GRACE: Duration = Duration::from_millis(200);
 const REAP_BUDGET: Duration = Duration::from_millis(100);
 
 #[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only subprocess tests inspect captured output")
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "deadline capture is used on Linux and in tests")
 )]
 #[derive(Debug)]
 pub struct DeadlineOutput {
@@ -106,6 +109,17 @@ enum Their {
 }
 
 impl Their {
+    fn explicit(fd: RawFd) -> io::Result<Self> {
+        if fd > libc::STDERR_FILENO {
+            return Ok(Self::Explicit(fd));
+        }
+        // SAFETY: a successful duplication returns a new descriptor owned here.
+        unsafe {
+            let dup = cvt(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3))?;
+            Ok(Self::Owned(owned(dup)))
+        }
+    }
+
     fn fd(&self) -> Option<RawFd> {
         match self {
             Their::Inherit => None,
@@ -148,15 +162,7 @@ fn to_child(io: &Stdio, readable: bool) -> io::Result<(Their, Option<File>)> {
     unsafe {
         match *io {
             Stdio::Inherit => Ok((Their::Inherit, None)),
-            Stdio::Fd(ref f) => {
-                let fd = f.as_raw_fd();
-                if (0..=libc::STDERR_FILENO).contains(&fd) {
-                    let dup = cvt(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3))?;
-                    Ok((Their::Owned(owned(dup)), None))
-                } else {
-                    Ok((Their::Explicit(fd), None))
-                }
-            }
+            Stdio::Fd(ref f) => Ok((Their::explicit(f.as_raw_fd())?, None)),
             Stdio::Piped => {
                 let mut fds = [0 as c_int; 2];
                 cvt(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;
@@ -185,6 +191,8 @@ impl Command {
     pub fn new(program: &str) -> Command {
         let mut c = Command {
             argv: Vec::new(),
+            env_remove: Vec::new(),
+            keep_fd: None,
             saw_nul: false,
             stdin: None,
             stdout: None,
@@ -206,6 +214,19 @@ impl Command {
         for a in args {
             self.arg(a);
         }
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn env_remove(&mut self, key: &str) -> &mut Command {
+        self.env_remove.push(key.into());
+        self
+    }
+
+    /// Keep a duplicate in the child. The caller holds fd open through spawn.
+    #[cfg(target_os = "linux")]
+    pub fn keep_fd(&mut self, fd: RawFd) -> &mut Command {
+        self.keep_fd = Some(fd);
         self
     }
 
@@ -252,8 +273,8 @@ impl Command {
     /// Keep `SIGCHLD` at its default or use a handler that leaves this child
     /// alone. `SIG_IGN` and `SA_NOCLDWAIT` prevent tracking the process group.
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only subprocess tests use deadline capture")
+        not(any(test, target_os = "linux")),
+        expect(dead_code, reason = "deadline capture is used on Linux and in tests")
     )]
     pub fn output_deadline(
         &mut self,
@@ -287,12 +308,27 @@ impl Command {
             to_child(self.stdin.as_ref().unwrap_or(default_stdin), true)?;
         let (their_stdout, our_stdout) = to_child(self.stdout.as_ref().unwrap_or(default), false)?;
         let (their_stderr, our_stderr) = to_child(self.stderr.as_ref().unwrap_or(default), false)?;
+        let keep = self.keep_fd.map(Their::explicit).transpose()?;
 
         let mut argv: Vec<*const c_char> = self.argv.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
 
+        let mut environment = Vec::new();
+        let mut envp = Vec::new();
+        if !self.env_remove.is_empty() {
+            for (mut key, value) in std::env::vars_os() {
+                if !self.env_remove.contains(&key) {
+                    key.push("=");
+                    key.push(value);
+                    environment.push(CString::new(key.as_bytes())?);
+                }
+            }
+            envp.extend(environment.iter().map(|s| s.as_ptr().cast_mut()));
+            envp.push(std::ptr::null_mut());
+        }
+
         // SAFETY: the spawn attribute and file action objects are initialised
-        // before use and destroyed after posix_spawnp returns; argv and the
+        // before use and destroyed after posix_spawnp returns. argv, envp and the
         // descriptors it duplicates stay alive across the call.
         let pid = unsafe {
             let mut attrs = MaybeUninit::<libc::posix_spawnattr_t>::uninit();
@@ -312,6 +348,16 @@ impl Command {
                             target,
                         ))?;
                     }
+                }
+                // Stdio may use the target as a source. Duplicate last and
+                // use a distinct target to clear CLOEXEC only in the child.
+                if let Some(fd) = keep.as_ref().and_then(Their::fd) {
+                    let target = if fd == 3 { 4 } else { 3 };
+                    cvt_nz(libc::posix_spawn_file_actions_adddup2(
+                        actions.as_mut_ptr(),
+                        fd,
+                        target,
+                    ))?;
                 }
                 let mut default_set = MaybeUninit::<libc::sigset_t>::uninit();
                 cvt(libc::sigemptyset(default_set.as_mut_ptr()))?;
@@ -354,7 +400,11 @@ impl Command {
                     actions.as_ptr(),
                     attrs.as_ptr(),
                     argv.as_ptr() as *const *mut c_char,
-                    environ as *const *mut c_char,
+                    if envp.is_empty() {
+                        environ as *const *mut c_char
+                    } else {
+                        envp.as_ptr()
+                    },
                 ))?;
                 Ok(pid)
             })();
@@ -530,17 +580,16 @@ fn reap_bounded(pid: libc::pid_t, deadline: Instant) -> io::Result<ExitStatus> {
         let mut status = 0;
         // SAFETY: status is writable and pid identifies the spawned child.
         match cvt(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) }) {
-            Ok(0) => {
-                let remaining = end.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
+            Ok(0) => {}
             Ok(_) => return Ok(ExitStatus::from_raw(status)),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
@@ -552,7 +601,9 @@ fn terminate_pgroup(pid: libc::pid_t, deadline: Instant) -> io::Result<ExitStatu
         .saturating_duration_since(Instant::now())
         .saturating_sub(REAP_BUDGET)
         .min(TERM_GRACE);
-    std::thread::sleep(grace);
+    if !grace.is_zero() {
+        std::thread::sleep(grace);
+    }
     // SAFETY: keeping the leader unreaped prevents reuse of the group id.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
     reap_bounded(pid, deadline)
@@ -867,7 +918,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn expired_reap_collects_waitable_leader() {
+    fn reap_collects_waitable_leader() {
         let limit = Deadline {
             at: Instant::now() + Duration::from_secs(3),
             cancel: None,
@@ -892,6 +943,44 @@ mod tests {
         let follow_up = cvt(unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) });
         assert!(result.unwrap().success());
         assert_eq!(follow_up.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn tight_deadline_reaps_live_group_leader() {
+        let limit = Deadline {
+            at: Instant::now() + Duration::from_secs(3),
+            cancel: None,
+        };
+        // Wait for SIGTERM to be ignored before racing the two signals.
+        let mut child = Command::new("sh")
+            .args(&["-c", "trap '' TERM; printf x; exec sleep 30"])
+            .spawn_with(&Stdio::Piped, Some(limit))
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let pid = child.pid;
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let result = terminate_pgroup(pid, deadline);
+        let end = Instant::now();
+        let mut status = 0;
+        // SAFETY: status is writable and pid identifies the spawned child.
+        let follow_up = cvt(unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) });
+        assert_eq!(result.unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(follow_up.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+        assert!(end <= deadline + Duration::from_millis(30));
+    }
+
+    #[test]
+    fn expired_deadline_does_not_wait_for_live_child() {
+        let mut command = std::process::Command::new("sleep");
+        let mut child = command.arg("30").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let start = Instant::now();
+        let result = reap_bounded(pid, start);
+        let elapsed = start.elapsed();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed < REAP_BUDGET / 2, "{elapsed:?}");
     }
 
     #[test]
@@ -963,11 +1052,10 @@ mod tests {
             let result = child.wait_with_deadline_using(limit, 0, reap_bounded);
             let elapsed = start.elapsed();
             drop(input);
-            assert!(reap_bounded(pid, Instant::now() + REAP_BUDGET)
-                .unwrap()
-                .success());
+            let status = reap_bounded(pid, Instant::now() + REAP_BUDGET).unwrap();
+            assert!(status.success());
             let err = result.unwrap_err();
-            assert!(elapsed < REAP_BUDGET, "{elapsed:?}");
+            assert!(elapsed < REAP_BUDGET / 2, "{elapsed:?}");
             assert_eq!(err.kind(), kind);
             assert!(err
                 .to_string()

@@ -49,6 +49,10 @@ pub struct TunConfig {
 #[cfg(target_os = "linux")]
 pub mod bpf;
 #[cfg(target_os = "linux")]
+pub mod ebtables;
+#[cfg(target_os = "linux")]
+pub use ebtables::{EbtablesGuard, RawIfaceLock};
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(target_os = "linux", test))]
 pub(crate) mod netns_test;
