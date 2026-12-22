@@ -281,36 +281,44 @@ async fn pool_port_and_retained_capacity_caps_bound_memory() {
 }
 
 #[tokio::test]
-async fn full_port_queue_preserves_request_and_session() {
+async fn full_port_queue_preserves_request_for_success_and_error_pads() {
     let r = Rig::new().await;
     let mut p = r.port(1);
     let req = padr(CLIENT);
-    let sent = r.send(&p, &req).await;
-    let offer = reply(&sent, CODE_PADO, 0);
-    let pads = reply(&sent, CODE_PADS, SID);
-    for _ in 0..RAW_PORT_QUEUE {
-        r.ingress(&offer);
+    for sid in [0, SID] {
+        let sent = r.send(&p, &req).await;
+        let offer = reply(&sent, CODE_PADO, 0);
+        let pads = reply(&sent, CODE_PADS, sid);
+        for _ in 0..RAW_PORT_QUEUE {
+            r.ingress(&offer);
+        }
+        r.ingress(&pads);
+        for _ in 0..RAW_PORT_QUEUE {
+            assert_eq!(queued(&mut p), reply(&req, CODE_PADO, 0));
+        }
+        assert_eq!(r.send(&p, &req).await, sent);
+        r.ingress(&pads);
+        assert_eq!(queued(&mut p), reply(&req, CODE_PADS, sid));
     }
-    r.ingress(&pads);
-    for _ in 0..RAW_PORT_QUEUE {
-        assert_eq!(queued(&mut p), reply(&req, CODE_PADO, 0));
-    }
-    assert_eq!(r.send(&p, &req).await, sent);
-    r.ingress(&pads);
-    assert_eq!(queued(&mut p), reply(&req, CODE_PADS, SID));
+}
 
-    let wan = src(&sent);
+#[tokio::test]
+async fn full_port_queue_only_matching_padt_ends_session() {
+    let r = Rig::new().await;
+    let mut p = r.port(1);
+    let wan = src(&r.establish(&mut p).await);
     for _ in 0..RAW_PORT_QUEUE {
         r.ingress(&session(wan, AC));
     }
-    let padt = build_padt(AC.into(), wan.into(), SID);
-    r.ingress(&padt);
+    r.ingress(&build_padt(mac(99).into(), wan.into(), SID));
+    r.ingress(&build_padt(AC.into(), wan.into(), SID + 1));
+    assert_eq!(r.send(&p, &session(AC, CLIENT)).await, session(AC, wan));
+    r.ingress(&build_padt(AC.into(), wan.into(), SID));
     for _ in 0..RAW_PORT_QUEUE {
         assert_eq!(queued(&mut p), session(CLIENT, AC));
     }
-    assert_eq!(r.send(&p, &session(AC, CLIENT)).await, session(AC, wan));
-    r.ingress(&padt);
-    assert_eq!(queued(&mut p), build_padt(AC.into(), CLIENT.into(), SID));
+    r.ingress(&session(wan, AC));
+    empty(&p);
     r.reject(&p, &session(AC, CLIENT)).await;
 }
 

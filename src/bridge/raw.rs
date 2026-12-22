@@ -467,7 +467,12 @@ impl RawBridge {
                 permit.send(out);
                 return;
             }
-            Err(mpsc::error::TrySendError::Full(())) => return,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                if frame.code == CODE_PADT && lease.state.established(frame.src, frame.sid) {
+                    lease.state = LeaseState::Idle;
+                }
+                return;
+            }
             Err(mpsc::error::TrySendError::Closed(())) => {}
         }
         drop(state);

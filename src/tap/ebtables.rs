@@ -19,6 +19,14 @@ const CLEANUP_DEADLINE: Duration = Duration::from_secs(8);
 const CMD_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_EBTABLES_OUTPUT: usize = 64 * 1024;
 
+fn listing_growth(chain: &str, iface: &str) -> usize {
+    let header = "\nBridge chain: , entries: 32, policy: RETURN\n".len() + chain.len();
+    let rule = "-i  -d ff:ff:ff:ff:ff:ff -j DROP\n".len() + iface.len();
+    let jump = "-j \n".len() + chain.len();
+    // Allow for legacy and nft formatting and growth of the FORWARD entry count.
+    header + MAX_RAW_WAN_MACS * rule + jump + 2048
+}
+
 fn iface_hash(iface: &str, bytes: usize) -> String {
     crate::secret::hex(&crate::hash::blake2s(&[iface.as_bytes()])[..bytes])
 }
@@ -170,20 +178,19 @@ fn owned_drop(tokens: &[&str], iface: &str) -> bool {
     parts.next().is_none() && local_unicast(&bytes)
 }
 
-// None means absent. An unlinked orphan has Some(0) references.
 fn inspect_chain(
     table: &str,
     chain: &str,
     iface: &str,
     allow_empty: bool,
-) -> Result<Option<usize>> {
-    let state = parse_listing(table, chain, Some((iface, allow_empty)))?;
-    Ok(state.map(|s| s.refs))
+) -> Result<Option<ChainState>> {
+    parse_listing(table, chain, Some((iface, allow_empty)))
 }
 
 struct ChainState {
     entries: usize,
     refs: usize,
+    listing_bytes: usize,
 }
 
 // Read-only observations also need to describe empty and foreign chains.
@@ -194,15 +201,16 @@ fn parse_listing(
 ) -> Result<Option<ChainState>> {
     let malformed = || errf!("incomplete or invalid ebtables filter listing");
     let mut lines = table
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .split_inclusive('\n')
+        .map(|line| (line.trim(), line.len()))
+        .filter(|(line, _)| !line.is_empty())
         .peekable();
-    let _ = lines.next_if_eq(&"Bridge table: filter");
+    let _ = lines.next_if(|(line, _)| *line == "Bridge table: filter");
     let mut seen = HashSet::new();
     let mut chain_entries = None;
     let mut refs = 0;
-    while let Some(header) = lines.next() {
+    let mut listing_bytes = 0;
+    while let Some((header, header_bytes)) = lines.next() {
         let (name, rest) = header
             .strip_prefix("Bridge chain: ")
             .and_then(|s| s.split_once(", entries: "))
@@ -219,6 +227,7 @@ fn parse_listing(
             return Err(malformed());
         }
         if name == chain {
+            listing_bytes += header_bytes;
             chain_entries = Some(entries);
             if let Some((_, allow_empty)) = owner {
                 let valid_count = entries <= MAX_RAW_WAN_MACS && (allow_empty || entries > 0);
@@ -228,7 +237,7 @@ fn parse_listing(
             }
         }
         for _ in 0..entries {
-            let rule = lines.next().ok_or_else(malformed)?;
+            let (rule, rule_bytes) = lines.next().ok_or_else(malformed)?;
             if !rule.starts_with('-') || rule.contains('\0') {
                 return Err(malformed());
             }
@@ -239,11 +248,15 @@ fn parse_listing(
             if name == chain && owner.is_some_and(|(iface, _)| !owned_drop(&tokens, iface)) {
                 return Err(errf!("foreign rule in ebtables chain {chain}"));
             }
-            if tokens.contains(&chain) {
+            let references_chain = tokens.contains(&chain);
+            if references_chain {
                 if owner.is_some() && (name != "FORWARD" || tokens != ["-j", chain]) {
                     return Err(errf!("foreign reference to ebtables chain {chain}"));
                 }
                 refs += 1;
+            }
+            if name == chain || references_chain {
+                listing_bytes += rule_bytes;
             }
         }
     }
@@ -253,7 +266,11 @@ fn parse_listing(
         }
     }
     if let Some(entries) = chain_entries {
-        Ok(Some(ChainState { entries, refs }))
+        Ok(Some(ChainState {
+            entries,
+            refs,
+            listing_bytes,
+        }))
     } else if refs == 0 {
         Ok(None)
     } else {
@@ -335,7 +352,12 @@ impl EbtablesGuard {
         };
         let chain = guard.chain();
         let table = guard.listing(deadline, cancel)?;
-        if let Some(refs) = inspect_chain(&table, chain, iface, false)? {
+        let orphan = inspect_chain(&table, chain, iface, false)?;
+        let retained = table.len() - orphan.as_ref().map_or(0, |s| s.listing_bytes);
+        if retained + listing_growth(chain, iface) >= MAX_EBTABLES_OUTPUT {
+            return Err(errf!("insufficient space in ebtables listing for cleanup"));
+        }
+        if let Some(ChainState { refs, .. }) = orphan {
             guard.remove(refs, refs.max(1) + 1, deadline, cancel)?;
         }
 
@@ -400,10 +422,6 @@ impl EbtablesGuard {
         let output = self.run(args, deadline, cancel)?;
         if !output.status.success() {
             return Err(Self::command_error(args[0], &output));
-        }
-        #[cfg(test)]
-        if let Some(flag) = cancel.filter(|_| output.stdout == b"cancel-after-F\n") {
-            flag.store(true, Ordering::Release);
         }
         Ok(output)
     }
@@ -495,8 +513,9 @@ impl EbtablesGuard {
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         // An empty chain cannot prove ownership on the next startup.
-        self.checked(&["-F", chain], deadline, cancel)?;
-        self.checked(&["-X", chain], deadline, None)?;
+        self.checked(&["-F", chain], deadline, None)?;
+        self.checked(&["-X", chain], deadline, None)
+            .map_err(|e| errf!("empty chain {chain} may remain after flush ({e})"))?;
         if cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
@@ -510,7 +529,7 @@ impl EbtablesGuard {
             .and_then(|table| inspect_chain(&table, self.chain(), &self.iface, allow_empty));
         let result = match ownership {
             Ok(None) => return,
-            Ok(Some(refs)) => {
+            Ok(Some(ChainState { refs, .. })) => {
                 let attempts = if refs > 0 || unlink_hint {
                     refs.max(1) + 1
                 } else {
@@ -589,7 +608,7 @@ test "$1 $2" = "-t filter"
 shift 2
 fault=$(cat fault)
 case "$fault:$1" in
-    fail-L:-L|fail-N:-N|fail-A:-A|fail-I:-I|fail-D:-D|lost-I:-D) exit 2 ;;
+    fail-L:-L|fail-N:-N|fail-A:-A|fail-I:-I|fail-D:-D|lost-I:-D|fail-X:-X) exit 2 ;;
     foreign-A:-A) echo '-j ACCEPT' >> rules; exit 2 ;;
     keep-jump:-D) exit 0 ;;
     bad-list:-D) echo invalid > listing; exit 2 ;;
@@ -606,6 +625,7 @@ case "$1" in
         echo "Bridge chain: FORWARD, entries: $(wc -l < jumps), policy: ACCEPT"
         cat jumps
         echo 'Bridge chain: OUTPUT, entries: 0, policy: ACCEPT'
+        if test -f foreign; then cat foreign; fi
         if test -f rules; then
             echo "Bridge chain: $(cat chain), entries: $(wc -l < rules), policy: RETURN"
             cat rules
@@ -653,7 +673,11 @@ case "$1" in
             test "$(cat gate)" = flush || exit 2
         fi
         : > rules
-        if test "$fault" = cancel-after-F; then echo cancel-after-F; fi ;;
+        if test "$fault" = cancel-after-F; then
+            touch flushed
+            until test -f resume; do sleep 0.01; done
+            sleep 0.1
+        fi ;;
     -X)
         test "$2" = "$(cat chain)"
         test ! -s rules && test ! -s jumps || exit 2
@@ -1270,7 +1294,72 @@ esac
     }
 
     #[test]
+    fn install_reserves_listing_space_for_cleanup() {
+        let f = Fixture::new(false);
+        let lock = f.lock().unwrap();
+        let chain = chain_name(IFACE).unwrap();
+        let limit = MAX_EBTABLES_OUTPUT - listing_growth(&chain, IFACE);
+        let install = || {
+            EbtablesGuard::install_with(
+                &f.program,
+                IFACE,
+                &full_pool(),
+                &lock,
+                None,
+                INSTALL_DEADLINE,
+                CLEANUP_DEADLINE,
+                CMD_DEADLINE,
+            )
+        };
+        let fill = |size: usize| {
+            let header = "Bridge chain: other, entries: 1500, policy: RETURN\n";
+            let rules = "-i eth0 -d 02:00:00:00:00:01 -j DROP\n".repeat(1500);
+            let padding = " ".repeat(size - BASE.len() - header.len() - rules.len());
+            fs::write(f.dir.join("foreign"), format!("{header}{padding}{rules}")).unwrap();
+            let before = f.command(&["-L"]);
+            assert_eq!(before.len(), size);
+            before
+        };
+        let refuse = |before: &str| {
+            f.fault("");
+            assert!(install().is_err());
+            assert_eq!(f.read("calls"), "-t filter -L\n");
+            assert_eq!(f.command(&["-L"]), before);
+        };
+        for size in [MAX_EBTABLES_OUTPUT - 100, limit] {
+            refuse(&fill(size));
+            f.assert_clean();
+        }
+        let before = fill(limit - 1);
+        let guard = install().unwrap();
+        let expanded = f.command(&["-L"]);
+        assert!(expanded.len() > before.len() && expanded.len() < MAX_EBTABLES_OUTPUT);
+        assert_eq!(f.read("rules").lines().count(), MAX_RAW_WAN_MACS);
+        assert_eq!(f.read("jumps"), format!("-j {chain}\n"));
+        drop(guard);
+        f.assert_clean();
+        assert_eq!(f.command(&["-L"]), before);
+
+        // A verified orphan only frees its own lines and unconditional jumps.
+        f.command(&["-N", &chain, "-P", "RETURN"]);
+        f.command(&["-A", &chain, "-i", IFACE, "-d", "2:0:0:0:0:1", "-j", "DROP"]);
+        f.command(&["-I", "FORWARD", "1", "-j", &chain]);
+        let foreign = f.read("foreign");
+        fs::write(f.dir.join("foreign"), format!(" {foreign}")).unwrap();
+        refuse(&f.command(&["-L"]));
+        fs::write(f.dir.join("foreign"), foreign).unwrap();
+        drop(install().unwrap());
+        f.assert_clean();
+        assert_eq!(f.command(&["-L"]), before);
+    }
+
+    #[test]
     fn orphan_removal_preserves_rules_or_finishes_delete_before_cancelling() {
+        check_cancelled_orphan_removal(false);
+        check_cancelled_orphan_removal(true);
+    }
+
+    fn check_cancelled_orphan_removal(fail_delete: bool) {
         let f = Fixture::new(false);
         let lock = f.lock().unwrap();
         let chain = chain_name(IFACE).unwrap();
@@ -1298,27 +1387,73 @@ esac
                 CLEANUP_DEADLINE,
                 CMD_DEADLINE,
             )
-            .unwrap_err()
-            .downcast::<io::Error>()
-            .unwrap()
-            .kind()
         };
         f.fault("");
         let short = 2 * MIN_TERMINATION_BUDGET - Duration::from_millis(1);
-        assert_eq!(recover(short), io::ErrorKind::TimedOut);
+        let err = recover(short).unwrap_err();
+        assert_eq!(
+            err.downcast::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
         let unlink = format!("-t filter -L\n-t filter -D FORWARD -j {chain}\n");
         assert_eq!(f.read("calls"), unlink);
         assert_eq!(f.read("rules"), rules);
 
         f.fault("cancel-after-F");
-        assert_eq!(recover(INSTALL_DEADLINE), io::ErrorKind::Interrupted);
+        let err = thread::scope(|scope| {
+            let worker = scope.spawn(|| recover(INSTALL_DEADLINE));
+            let until = Instant::now() + CMD_DEADLINE;
+            while !f.dir.join("flushed").exists() {
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(f.read("rules"), "");
+            cancel.store(true, Ordering::Release);
+            if fail_delete {
+                fs::write(f.dir.join("fault"), "fail-X").unwrap();
+            }
+            fs::write(f.dir.join("resume"), "").unwrap();
+            worker.join().unwrap().unwrap_err()
+        });
         assert_eq!(
             f.read("calls"),
             format!("{unlink}-t filter -F {chain}\n-t filter -X {chain}\n")
         );
-        f.assert_clean();
         f.fault("");
-        drop(f.install(&lock).unwrap());
+        cancel.store(false, Ordering::Release);
+        if fail_delete {
+            assert_ne!(
+                err.downcast_ref::<io::Error>().map(io::Error::kind),
+                Some(io::ErrorKind::Interrupted),
+                "{err}"
+            );
+            assert!(err.to_string().contains("ebtables -X failed"), "{err}");
+            assert!(
+                err.to_string().contains(&format!("empty chain {chain}")),
+                "{err}"
+            );
+            let listing = f.command(&["-L"]);
+            assert_eq!(
+                listing,
+                format!("{BASE}Bridge chain: {chain}, entries: 0, policy: RETURN\n")
+            );
+            f.fault("");
+            let err = recover(INSTALL_DEADLINE).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("cannot verify ownership of ebtables chain {chain}")
+            );
+            assert_eq!(f.read("calls"), "-t filter -L\n");
+            assert_eq!(f.command(&["-L"]), listing);
+            f.command(&["-X", &chain]);
+        } else {
+            assert_eq!(
+                err.downcast::<io::Error>().unwrap().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        f.assert_clean();
+        drop(recover(INSTALL_DEADLINE).unwrap());
         f.assert_clean();
     }
 
@@ -1451,7 +1586,11 @@ esac
         let f = Fixture::new(true);
         let chain = chain_name(IFACE).unwrap();
         let listing = || f.command(&["-L"]);
-        let inspect = |table: &str| inspect_chain(table, &chain, IFACE, false).unwrap();
+        let inspect = |table: &str| {
+            inspect_chain(table, &chain, IFACE, false)
+                .unwrap()
+                .map(|s| s.refs)
+        };
         let initial = listing();
         assert_eq!(inspect(&initial), None);
         let verify = || {
