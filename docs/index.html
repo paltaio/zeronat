@@ -585,14 +585,35 @@ pppd plugin rp-pppoe.so zn0 user &lt;user&gt;</code></pre>
       enslaves the NIC, and persists the change. On a single-NIC server, where the uplink itself must join
       the bridge, it moves that interface's address onto the bridge and waits for you to confirm you still
       have access, reverting within ~30s if you do not.</p>
+
+      <h3>Raw PPPoE bridge</h3>
+      <p><code>--raw-iface &lt;iface&gt;</code> bridges PPPoE Discovery (<code>0x8863</code>) and Session
+      (<code>0x8864</code>) frames directly on a Linux Ethernet interface over <code>AF_PACKET</code>,
+      without <code>/dev/net/tun</code> or promiscuous mode. The server allocates up to 32 locally
+      administered WAN MACs, attaches a locked cBPF filter for those addresses, and rewrites PPPoE
+      client MACs onto that pool so <code>znpppoe</code> and <code>--tap</code> clients share the link
+      without exposing their own MACs. It cannot be combined with <code>--tap</code>, <code>--tun</code>,
+      or port forwards.</p>
+<pre><code>ZERONAT_SEED="$SEED" zeronat server --control 2222 --client pppoe \
+  --raw-iface wan0 --raw-bridge br0 --raw-ebtables --workers 1</code></pre>
+      <p><code>--raw-bridge &lt;bridge&gt;</code> inspects that bridge's FDB at startup to avoid MAC
+      collisions (default: the interface's master bridge, or <code>br0</code> when present).
+      <code>--raw-ebtables</code> installs a per-interface <code>ebtables</code> chain in
+      <code>FORWARD</code> to stop LAN flooding toward the reserved WAN MACs and removes it on exit.
+      <code>--workers 1</code> runs a single-threaded runtime for constrained hosts, and
+      <code>--allow-legacy-urandom</code> permits <code>/dev/urandom</code> on older Linux kernels
+      without <code>getrandom(2)</code> or <code>/dev/random</code>. Linux only; needs
+      <code>CAP_NET_RAW</code> (and <code>CAP_NET_ADMIN</code> with <code>--raw-ebtables</code>).</p>
     </section>
 
     <section id="peers">
       <h2>Peer sessions</h2>
       <p>Two clients of one server can run a session with each other. One side provides a capability,
-      the other names that side by client id; the server pairs them and both ends try a UDP punch. A
-      pair that punches through runs directly between the two hosts, and one that does not runs over
-      the server. A client on the TCP transport never punches, so its pairs are always relayed.</p>
+      the other names that side by its 64-hex peer identity; the server pairs them and both ends try a
+      UDP punch. A pair that punches through runs directly between the two hosts, and one that does not
+      runs over the server. A client on the TCP transport never punches, so its pairs are always
+      relayed. Any client with a peer slot sets <code>peer_secret</code> under <code>[client]</code>,
+      and providers list admitted consumers in <code>[peer].allow</code>.</p>
       <p>The session inside a pair is Noise-encrypted with the profile's secret, so a relayed pair
       moves ciphertext the server passes along without opening it. A direct pair and a relayed one
       look the same to whatever runs over them.</p>
@@ -612,15 +633,22 @@ pppd plugin rp-pppoe.so zn0 user &lt;user&gt;</code></pre>
       through the pair the same way they route it through a server. One exit provider serves one
       consumer at a time; a second is refused while that pair is up.</p>
 <pre><code><span class="c"># provider client.toml: serve one peer an exit</span>
+[client]
+peer_secret = "&lt;64-hex-provider-secret&gt;"
+
 [peer]
 exit = true
 exit_iface = "eth0"
+allow = ["&lt;64-hex-consumer-peer-identity&gt;"]
 
 <span class="c"># consumer client.toml: route through that peer</span>
+[client]
+peer_secret = "&lt;64-hex-consumer-secret&gt;"
+
 [tun]
 exit = true
 exit_strict = true
-exit_via = "office-b1c2"</code></pre>
+exit_via = "&lt;64-hex-provider-peer-identity&gt;"</code></pre>
       <p>A <code>[tun]</code> that names <code>exit_via</code> describes the peer session, so the
       same client cannot also run a server tunnel from it, and the table takes no
       <code>address</code>. <code>dev</code> names the consumer's device (default <code>zn0</code>).
@@ -632,9 +660,13 @@ exit_via = "office-b1c2"</code></pre>
       and switches Ethernet frames between the bridge and every consumer attached to it. Several
       consumers can share one segment provider.</p>
 <pre><code><span class="c"># provider client.toml</span>
+[client]
+peer_secret = "&lt;64-hex-provider-secret&gt;"
+
 [peer]
-segment = "br0"</code></pre>
-      <p><code>znpppoe --peer &lt;client-id&gt;</code> is the consumer for a segment: it opens its PPPoE
+segment = "br0"
+allow = ["&lt;64-hex-consumer-peer-identity&gt;"]</code></pre>
+      <p><code>znpppoe --peer &lt;64-hex-peer-identity&gt;</code> is the consumer for a segment: it opens its PPPoE
       sessions over that peer's segment instead of a bridge port on the server. See
       <a href="#znpppoe">PPPoE proxy</a>.</p>
 
@@ -642,8 +674,8 @@ segment = "br0"</code></pre>
       <p>The client admin attaches and detaches peer slots on a running client:</p>
 <pre><code>zeronat client admin attach-provider exit eth0     <span class="c"># serve peers an exit</span>
 zeronat client admin attach-provider segment br0   <span class="c"># serve peers an L2 segment</span>
-zeronat client admin attach-peer office-b1c2 --dev zn0 --exit --exit-strict
-zeronat client admin detach-peer office-b1c2
+zeronat client admin attach-peer &lt;64-hex-peer-identity&gt; --dev zn0 --exit --exit-strict
+zeronat client admin detach-peer &lt;64-hex-peer-identity&gt;
 zeronat client admin detach-provider exit</code></pre>
       <p>An attach writes the <code>[tun]</code> or <code>[peer]</code> table it declares to the
       config file when the client booted from one, so it survives a restart. Detaching a provider
@@ -685,8 +717,9 @@ ZERONAT_SECRET="$SECRET" ZERONAT_DISCOVERY_SECRET="$DISCOVERY" \
       <h2>PPPoE proxy (znpppoe)</h2>
       <p><code>znpppoe</code> opens many PPPoE sessions in userspace over one tunnel and exposes each as a
       SOCKS5 and HTTP CONNECT egress, each with its own ISP-assigned IP. It needs no kernel interface and no
-      privileges. The server is a normal L2 bridge to the PPPoE segment (<code>--tap</code>, see above); the
-      proxy credentials are separate from the PPPoE login, and the username selects the egress session.</p>
+      privileges. The server bridges to the PPPoE segment with <code>--tap</code> or
+      <code>--raw-iface</code> (see above); the proxy credentials are separate from the PPPoE login, and the
+      username selects the egress session.</p>
 <pre><code>docker run -d --name znpppoe -p 127.0.0.1:1080:1080 -p 127.0.0.1:8081:8081 \
   -e ZN_SEED="$SEED" -e ZN_CLIENT_ID=pppoe \
   -e ZN_USER=&lt;pppoe-user&gt; -e ZN_PASSWORD=&lt;pppoe-pass&gt; \
@@ -698,7 +731,7 @@ ZERONAT_SECRET="$SECRET" ZERONAT_DISCOVERY_SECRET="$DISCOVERY" \
       <code>proxy_s&lt;token&gt;</code> is sticky (one IP per token).</p>
 <pre><code>curl --socks5 proxy:&lt;proxy-pass&gt;@127.0.0.1:1080 https://ifconfig.me              <span class="c"># rotates</span>
 curl --proxy http://proxy_sjob42:&lt;proxy-pass&gt;@127.0.0.1:8081 https://ifconfig.me  <span class="c"># sticky</span></code></pre>
-      <p><code>--peer &lt;client-id&gt;</code> attaches the sessions to that client's L2 segment, served by
+      <p><code>--peer &lt;64-hex-peer-identity&gt;</code> attaches the sessions to that peer's L2 segment, served by
       another zeronat client running <code>segment</code> in its <code>[peer]</code> section; the
       frames ride a peer session between the two. It still names the server with <code>--host</code>
       or <code>--dht</code>, since the server is what pairs them. See
@@ -713,10 +746,13 @@ curl --proxy http://proxy_sjob42:&lt;proxy-pass&gt;@127.0.0.1:8081 https://ifcon
 
     <section id="build">
       <h2>Build</h2>
-<pre><code>cargo build --release    <span class="c"># dynamic binary</span>
-./build.sh               <span class="c"># static musl binary</span></code></pre>
+<pre><code>cargo build --release            <span class="c"># dynamic binary</span>
+./build.sh                       <span class="c"># static musl binary</span>
+./build.sh --modem [target ...]  <span class="c"># static no-default-features build via cargo-zigbuild</span></code></pre>
       <p><code>build.sh</code> uses the nightly toolchain (<code>rust-src</code> component) for a
-      size-optimized static build.</p>
+      size-optimized static build. <code>--modem</code> builds with <code>--no-default-features</code>
+      and <code>--profile modem</code>, defaulting to <code>mips-unknown-linux-musl</code> and checking
+      that the output stays under 4.5 MiB.</p>
     </section>
 
     <section id="cli">
@@ -742,6 +778,12 @@ curl --proxy http://proxy_sjob42:&lt;proxy-pass&gt;@127.0.0.1:8081 https://ifcon
           <tr><td><code>--tap &lt;NAME&gt;</code></td><td>L2 bridge mode (Linux): create or attach this TAP device</td></tr>
           <tr><td><code>--tap-mtu &lt;N&gt;</code></td><td>TAP MTU (default 1400)</td></tr>
           <tr><td><code>--bridge &lt;NAME&gt;</code></td><td>Enslave the TAP to this existing bridge</td></tr>
+          <tr><td><code>--raw-iface &lt;IFACE&gt;</code></td><td>Bridge PPPoE directly on a Linux Ethernet interface via <code>AF_PACKET</code></td></tr>
+          <tr><td><code>--raw-bridge &lt;BRIDGE&gt;</code></td><td>Check this parent bridge for MAC conflicts at startup (requires <code>--raw-iface</code>)</td></tr>
+          <tr><td><code>--raw-ebtables</code></td><td>Install an <code>ebtables</code> <code>FORWARD</code> chain to block LAN flooding to reserved WAN MACs (requires <code>--raw-iface</code>)</td></tr>
+          <tr><td><code>--allow-legacy-urandom</code></td><td>Allow <code>/dev/urandom</code> on older Linux kernels without <code>getrandom(2)</code> or <code>/dev/random</code></td></tr>
+          <tr><td><code>--workers &lt;N&gt;</code></td><td>Runtime worker threads (<code>1</code> selects a single-threaded runtime)</td></tr>
+          <tr><td><code>--exit-after &lt;SECS&gt;</code></td><td>Stop after this many seconds of serving</td></tr>
           <tr><td><code>--kcp-window &lt;N&gt;</code></td><td>KCP window in segments for the UDP transport (default 256, range 32-4096; or env <code>ZERONAT_KCP_WINDOW</code>)</td></tr>
           <tr><td><code>--server dht</code></td><td>Publish this server's address to the DHT for discovery</td></tr>
           <tr><td><code>--discovery &lt;64-HEX&gt;</code></td><td>Discovery credential the DHT record is keyed by (or env <code>ZERONAT_DISCOVERY_SECRET</code>, or derived from the seed); required with <code>--server dht</code></td></tr>
@@ -826,10 +868,11 @@ curl --proxy http://proxy_sjob42:&lt;proxy-pass&gt;@127.0.0.1:8081 https://ifcon
 
     <section id="scope">
       <h2>Scope</h2>
-      <p>Built for a single operator with one shared secret. The secret is one master key: any client can
-      derive the server key and other client keys, so there is no per-client isolation or revocation. It is
-      not hardened against a hostile public internet: no connection rate limiting and unbounded session
-      tracking. Acceptable for self-owned infrastructure.</p>
+      <p>Built for self-owned infrastructure. Each client uses its own credential (derived from
+      <code>ZERONAT_SEED</code> or set explicitly) and can be added, rotated, or revoked without
+      rekeying other clients; remote admin and DHT discovery use separate credentials. The UDP control
+      port verifies source addresses with stateless cookies before allocating session state, and the
+      server caps concurrent handshakes, UDP control sessions, and active connections per listener.</p>
       <p class="foot">MIT, Copyright (c) 2026 Palta Studios.</p>
     </section>
 
