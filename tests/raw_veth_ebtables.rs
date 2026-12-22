@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+#[path = "raw_veth_ebtables/load.rs"]
+mod load;
 #[path = "../src/tap/netns_test.rs"]
 mod netns_test;
 
@@ -266,20 +268,24 @@ impl Lab {
     }
 
     async fn establish(&self, id: &str) -> Result<(Client, MacAddr)> {
+        self.establish_from(id, STATION).await
+    }
+
+    async fn establish_from(&self, id: &str, station: MacAddr) -> Result<(Client, MacAddr)> {
         let mut client = self.connect(id).await?;
-        client.send(&build_padi(STATION, &[], Some(UNIQ))).await?;
+        client.send(&build_padi(station, &[], Some(UNIQ))).await?;
         let (lease, first) = self.discovery(CODE_PADI).await?;
         client
-            .expect(&discovery_reply(STATION, CODE_PADO, UNIQ))
+            .expect(&discovery_reply(station, CODE_PADO, UNIQ))
             .await?;
         client
-            .send(&build_padr(STATION, AC, &[], None, Some(UNIQ)))
+            .send(&build_padr(station, AC, &[], None, Some(UNIQ)))
             .await?;
         let (same, second) = self.discovery(CODE_PADR).await?;
         assert_eq!(lease, same);
         assert_ne!(first, second);
         client
-            .expect(&discovery_reply(STATION, CODE_PADS, UNIQ))
+            .expect(&discovery_reply(station, CODE_PADS, UNIQ))
             .await?;
         Ok((client, lease))
     }
@@ -742,7 +748,12 @@ impl Drop for Process {
 
 impl Lab {
     async fn server_process(&self, timed: bool) -> Result<Process> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zeronat"));
+        self.start_server(Path::new(env!("CARGO_BIN_EXE_zeronat")), &["one"], timed)
+            .await
+    }
+
+    async fn start_server(&self, bin: &Path, clients: &[&str], timed: bool) -> Result<Process> {
+        let mut command = Command::new(bin);
         command
             .stderr(Stdio::null())
             .env_clear()
@@ -754,14 +765,15 @@ impl Lab {
                 "127.0.0.1",
                 "--control",
                 &PORT.to_string(),
-                "--client",
-                "one",
                 "--raw-iface",
                 IFACE,
                 "--raw-ebtables",
                 "--workers",
                 "1",
             ]);
+        for id in clients {
+            command.args(["--client", id]);
+        }
         if timed {
             command.args(["--exit-after", "1"]);
         }
