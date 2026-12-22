@@ -1,0 +1,2 @@
+[build.env]
+passthrough = ["ZERONAT_RELEASE_PUBKEY"]
