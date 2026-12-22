@@ -11,7 +11,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 target=mips-unknown-linux-musl
-bin="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$target/modem/zeronat"
+target_dir="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$REPO_ROOT/target}}"
+export CARGO_TARGET_DIR="$target_dir"
+bin="$target_dir/$target/modem/zeronat"
 max_bytes=4718592
 
 fail() {
@@ -54,7 +56,12 @@ check_size_limit() (
   cat >"$tmp/bin/cargo" <<'SHIM'
 #!/usr/bin/env bash
 set -euo pipefail
-dir="$CARGO_TARGET_DIR/mips-unknown-linux-musl/modem"
+while (( $# )) && [[ "$1" != --target-dir ]]; do shift; done
+if (( $# < 2 )) || [[ -z "$2" ]]; then
+  echo "Missing --target-dir" >&2
+  exit 2
+fi
+dir="$2/mips-unknown-linux-musl/modem"
 case "$SHIM_SIZE" in
   missing) exit 0 ;;
   failed) exit 42 ;;
@@ -63,7 +70,7 @@ mkdir -p "$dir"
 truncate -s "$SHIM_SIZE" "$dir/zeronat"
 SHIM
   chmod +x "$tmp/bin/cargo"
-  export PATH="$tmp/bin:$PATH" CARGO_TARGET_DIR="$tmp/target"
+  export PATH="$tmp/bin:$PATH" CARGO_TARGET_DIR="$tmp/shim-target"
 
   check_build() {
     local status=0
@@ -82,6 +89,16 @@ SHIM
   grep -Fq "$max_bytes" "$tmp/err" || fail "Missing size limit error"
   check_build "$((max_bytes - 1))" 0
   check_build failed 42
+
+  cd "$tmp"
+  mkdir -p "default-target/$target/modem"
+  ln -s default-target target
+  truncate -s 1024 "default-target/$target/modem/zeronat"
+  unset CARGO_TARGET_DIR
+  export CARGO_BUILD_TARGET_DIR="$tmp/alt-target"
+  check_build "$max_bytes" 1
+  grep -Fq "$CARGO_BUILD_TARGET_DIR/$target/modem/zeronat is $max_bytes bytes" "$tmp/err" ||
+    fail "Expected the size check to reject the redirected binary"
   echo "Modem build rejected $max_bytes bytes and accepted $((max_bytes - 1)) bytes"
 )
 

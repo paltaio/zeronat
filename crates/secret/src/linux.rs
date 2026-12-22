@@ -220,10 +220,12 @@ impl Rng {
         loop {
             let raw = fs::read_to_string(self.entropy.as_ref())
                 .map_err(|e| wait.context(&self.entropy, e))?;
-            let last = raw.trim().parse::<u32>().map_err(|_| {
+            let raw = raw.trim();
+            let last = raw.parse::<u32>().map_err(|_| {
+                let value: String = raw.escape_default().take(32).collect();
                 wait.context(
                     &self.entropy,
-                    io::Error::new(ErrorKind::InvalidData, format!("invalid value {raw:?}")),
+                    io::Error::new(ErrorKind::InvalidData, format!("invalid value \"{value}\"")),
                 )
             })?;
             if last >= threshold {
@@ -322,7 +324,7 @@ impl Wait<'_> {
     fn context(&self, path: &str, e: io::Error) -> io::Error {
         io::Error::new(
             e.kind(),
-            format!("{path} after {:?}: {e}", self.start.elapsed()),
+            format!("{path} after {}ms: {e}", self.start.elapsed().as_millis()),
         )
     }
 }
@@ -330,6 +332,22 @@ impl Wait<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_counter_reports_elapsed_ms_and_bounded_escaped_value() {
+        let counters = crate::test_hooks::Counters::default();
+        counters.set("bad\n\t012345678901234567890123456789\n");
+        let rng = counters.legacy(true);
+        let error = rng
+            .check_entropy_readiness_with(Duration::ZERO, None)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let message = error.to_string();
+        let (prefix, value) = message.split_once("ms: invalid value ").unwrap();
+        let (_, elapsed) = prefix.rsplit_once(" after ").unwrap();
+        assert!(elapsed.parse::<u128>().is_ok());
+        assert_eq!(value, r#""bad\n\t0123456789012345678901234""#);
+    }
 
     #[test]
     fn wrong_device_cannot_latch_readiness() {

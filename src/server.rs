@@ -1513,6 +1513,22 @@ fn open_device(settings: &ServerSettings) -> Result<OpenedDevice> {
 /// Bind both control sockets and initialize admission before starting any tasks.
 #[inline(never)]
 async fn boot(settings: ServerSettings) -> Result<Boot> {
+    for listener in &settings.listeners {
+        if listener.port == settings.control_port
+            && (listener.bind_ip == settings.bind
+                || listener.bind_ip.is_unspecified()
+                || settings.bind.is_unspecified())
+        {
+            return Err(errf!(
+                "{} listener {}:{} conflicts with control endpoint {}:{}",
+                proto_name(listener.proto),
+                listener.bind_ip,
+                listener.port,
+                settings.bind,
+                settings.control_port
+            ));
+        }
+    }
     let Credentials {
         clients: authorized_clients,
         admin_psk,
@@ -3815,13 +3831,8 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn cookie_failure_releases_control_sockets_for_retry() {
-        let bind = Ipv4Addr::LOCALHOST;
-        let probe = TcpListener::bind((bind, 0)).await.unwrap();
-        let control_port = probe.local_addr().unwrap().port();
-        let settings = || ServerSettings {
+    fn test_settings(bind: Ipv4Addr, control_port: u16) -> ServerSettings {
+        ServerSettings {
             bind,
             control_port,
             secret: "01".repeat(32),
@@ -3844,7 +3855,77 @@ mod tests {
             file_clients: Vec::new(),
             file_exit: None,
             file_exit_iface: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn control_conflicts_preserve_file_and_allow_retry() {
+        let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        let load = || {
+            let file = config::load(&path).unwrap();
+            let control: std::net::SocketAddrV4 = file.control.as_ref().unwrap().parse().unwrap();
+            let mut settings = test_settings(*control.ip(), control.port());
+            settings.config_path = Some(path.clone());
+            settings.file_control = file.control;
+            for listener in file.listeners {
+                settings.listeners.push(ListenerSpec {
+                    bind_ip: listener.bind_ip,
+                    proto: listener.proto,
+                    port: listener.port,
+                    source: Source::File,
+                    cli_locked: false,
+                });
+            }
+            settings
         };
+        let local = Ipv4Addr::LOCALHOST;
+        let any = Ipv4Addr::UNSPECIFIED;
+        for proto in [Proto::Tcp, Proto::Udp] {
+            for (bind, bind_ip) in [(local, local), (local, any), (any, local)] {
+                let probe = TcpListener::bind((bind, 0)).await.unwrap();
+                let port = probe.local_addr().unwrap().port();
+                let other = TcpListener::bind((bind_ip, 0)).await.unwrap();
+                let other_port = other.local_addr().unwrap().port();
+                drop((probe, other));
+                let name = proto_name(proto);
+                let config = |listener_port| {
+                    format!(
+                        "[server]\ncontrol = \"{bind}:{port}\"\n\n[[listeners]]\n\
+                         bind_ip = \"{bind_ip}\"\nproto = \"{name}\"\nport = {listener_port}\n"
+                    )
+                };
+                let original = config(port);
+                std::fs::write(&path, &original).unwrap();
+                let err = boot(load()).await.err().expect("accepted control conflict");
+                let message = err.to_string();
+                assert!(message.contains(&format!("{name} listener {bind_ip}:{port}")));
+                assert!(message.contains(&format!("control endpoint {bind}:{port}")));
+                assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+
+                let fixed = config(other_port);
+                std::fs::write(&path, &fixed).unwrap();
+                let booted = boot(load()).await.unwrap();
+                assert_eq!(booted.listeners[0].port, other_port);
+                let request = Msg::AddListener {
+                    bind_ip,
+                    proto,
+                    port,
+                };
+                let (ok, error) = apply_mutation(&booted.srv, request).await;
+                assert!(!ok && error.contains("cannot bind"), "{error}");
+                assert_eq!(std::fs::read(&path).unwrap(), fixed.as_bytes());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cookie_failure_releases_control_sockets_for_retry() {
+        let bind = Ipv4Addr::LOCALHOST;
+        let probe = TcpListener::bind((bind, 0)).await.unwrap();
+        let control_port = probe.local_addr().unwrap().port();
+        let settings = || test_settings(bind, control_port);
         drop(probe);
         let counters = crate::secret::test_hooks::Counters::default();
         let _rng = counters.install("", "/dev/urandom", true);

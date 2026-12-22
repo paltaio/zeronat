@@ -30,17 +30,19 @@ base_flags="-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=i
 musl_flags="-Crelocation-model=static -Ctarget-feature=+crt-static -Clinker-features=+lld -Clink-self-contained=+linker -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--build-id=none -Clink-arg=-Wl,-z,noseparate-code -Clink-arg=-Wl,--no-eh-frame-hdr -Clink-arg=-Wl,-O2"
 modem_musl_flags="-Crelocation-model=static -Ctarget-feature=+crt-static -Clink-self-contained=no -Clink-arg=-Wl,--build-id=none -Clink-arg=-Wl,--no-eh-frame-hdr -Clink-arg=-Wl,-O2"
 
+target_dir="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
 for t in "${targets[@]}"; do
   if "$modem"; then
     export RUSTFLAGS="$base_flags $modem_musl_flags"
     cargo +nightly zigbuild \
+      --target-dir "$target_dir" \
       --locked \
       --no-default-features \
       --profile modem \
       -Z build-std=std,panic_abort \
       -Z build-std-features=optimize_for_size \
       --target "$t"
-    bin="${CARGO_TARGET_DIR:-target}/$t/modem/zeronat"
+    bin="$target_dir/$t/modem/zeronat"
     if [ ! -f "$bin" ] || [ ! -s "$bin" ]; then
       echo "Missing or empty modem binary: $bin" >&2
       exit 1
@@ -63,9 +65,10 @@ for t in "${targets[@]}"; do
   fi
   export RUSTFLAGS
   cargo +nightly build \
+    --target-dir "$target_dir" \
     -Z build-std=std,panic_abort \
     -Z build-std-features=optimize_for_size \
     --target "$t" --release
-  bin="${CARGO_TARGET_DIR:-target}/$t/release/zeronat"
+  bin="$target_dir/$t/release/zeronat"
   printf '%s  %s bytes\n' "$t" "$(stat -c%s "$bin")"
 done
