@@ -162,10 +162,10 @@ impl AnnounceChallenge {
     /// Returns an error when the system random source is unavailable.
     pub fn mint(identity: &[u8; 32]) -> Result<Option<AnnounceChallenge>> {
         let mut eph_priv = [0u8; 32];
-        getrandom::getrandom(&mut eph_priv)
+        crate::secret::fill_bytes(&mut eph_priv)
             .map_err(|e| -> Error { errf!("generating an ephemeral key: {e}") })?;
         let mut nonce = [0u8; 32];
-        getrandom::getrandom(&mut nonce)
+        crate::secret::fill_bytes(&mut nonce)
             .map_err(|e| -> Error { errf!("generating a challenge nonce: {e}") })?;
         let shared = x25519(eph_priv, *identity);
         if shared == [0u8; 32] {
@@ -378,7 +378,7 @@ impl XxHandshake {
 
     fn new(initiator: bool, static_private: &[u8; 32], prologue: &[u8]) -> Result<Self> {
         let mut e_priv = [0u8; 32];
-        getrandom::getrandom(&mut e_priv)
+        crate::secret::fill_bytes(&mut e_priv)
             .map_err(|e| -> Error { errf!("generating an ephemeral key: {e}") })?;
         let mut ss = SymmetricState::new(XX_PATTERN);
         ss.mix_hash(prologue);
@@ -489,9 +489,13 @@ fn nn_start(psk: &[u8; 32], prologue: &[u8]) -> SymmetricState {
 /// returns the ephemeral private key and the message carrying the ephemeral
 /// public key and the sealed payload.
 #[inline(never)]
-fn nn_write(ss: &mut SymmetricState, re: Option<&[u8; 32]>, payload: &[u8]) -> ([u8; 32], Vec<u8>) {
+fn nn_write(
+    ss: &mut SymmetricState,
+    re: Option<&[u8; 32]>,
+    payload: &[u8],
+) -> Result<([u8; 32], Vec<u8>)> {
     let mut e_priv = [0u8; 32];
-    getrandom::getrandom(&mut e_priv).expect("system randomness");
+    crate::secret::fill_bytes(&mut e_priv)?;
     let e_pub = public_identity(&e_priv);
     ss.mix_hash(&e_pub);
     ss.mix_key(&e_pub);
@@ -502,7 +506,7 @@ fn nn_write(ss: &mut SymmetricState, re: Option<&[u8; 32]>, payload: &[u8]) -> (
     let mut msg = Vec::with_capacity(DHLEN + ct.len());
     msg.extend_from_slice(&e_pub);
     msg.extend_from_slice(&ct);
-    (e_priv, msg)
+    Ok((e_priv, msg))
 }
 
 /// Read the `e` token and, with `e_priv` given, the `ee` token behind it:
@@ -544,7 +548,7 @@ async fn initiate(
     }
     let mut ss = nn_start(psk, prologue);
     // Message 1: tokens [psk, e]
-    let (e_priv, msg1) = nn_write(&mut ss, None, payload1);
+    let (e_priv, msg1) = nn_write(&mut ss, None, payload1)?;
     write_frame(&mut *stream, &msg1).await?;
     // Message 2: tokens [e, ee]
     let msg2 = read_frame(&mut stream).await?;
@@ -570,7 +574,7 @@ async fn respond(
     let msg1 = read_frame(&mut stream).await?;
     let (re, payload1) = nn_read(&mut ss, None, &msg1, "handshake message 1 too short")?;
     // Message 2: tokens [e, ee]
-    let (_, msg2) = nn_write(&mut ss, Some(&re), payload2);
+    let (_, msg2) = nn_write(&mut ss, Some(&re), payload2)?;
     write_frame(&mut *stream, &msg2).await?;
     Ok((stream, ss.keys(false), payload1))
 }
@@ -1108,6 +1112,72 @@ async fn claim_responder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nn_write_propagates_rng_error() {
+        let counters = crate::secret::test_hooks::Counters::default();
+        let _rng = counters.install("/dev/random", "/dev/null", false);
+        crate::secret::check_entropy_readiness(std::time::Duration::ZERO, None).unwrap();
+        let mut state = nn_start(&[1; 32], &[]);
+        let err = nn_write(&mut state, None, &[]).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn all_callers_enforce_readiness_gate() {
+        use std::io::{self, ErrorKind};
+
+        fn assert_error<T>(result: Result<T>, kind: ErrorKind) {
+            let err = result.err().expect("expected an entropy error");
+            assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), kind);
+        }
+
+        let psk = [1; 32];
+        let (_, msg) = nn_write(&mut nn_start(&psk, &[]), None, &[]).unwrap();
+        let check = async |kind| {
+            let (mut peer, server) = tokio::io::duplex(256);
+            write_frame(&mut peer, &msg).await.unwrap();
+            assert_error(server_handshake(server, &psk).await, kind);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+
+            let (client, mut peer) = tokio::io::duplex(256);
+            peer.shutdown().await.unwrap();
+            assert_error(client_handshake(client, &psk).await, kind);
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+
+            assert_error(crate::admission::CookieJar::new(), kind);
+            assert_eq!(crate::secret::generate().unwrap_err().kind(), kind);
+        };
+
+        let counters = crate::secret::test_hooks::Counters::default();
+        {
+            let _rng = counters.install("", "/dev/urandom", false);
+            check(ErrorKind::PermissionDenied).await;
+        }
+        {
+            let _rng = counters.install("/dev/random", "/dev/null", false);
+            check(ErrorKind::UnexpectedEof).await;
+        }
+        let _rng = counters.install("", "/dev/urandom", true);
+        check(ErrorKind::NotFound).await;
+        counters.set("1");
+        check(ErrorKind::TimedOut).await;
+        counters.set("64");
+        let (client, server) = tokio::io::duplex(256);
+        let (initiator, responder) = tokio::join!(
+            client_handshake(client, &psk),
+            server_handshake(server, &psk)
+        );
+        initiator.unwrap();
+        responder.unwrap();
+        crate::admission::CookieJar::new().unwrap();
+        crate::secret::generate().unwrap();
+    }
 
     fn credentials(id: &str, psk: [u8; 32]) -> ClientCredentials {
         [(client_selector(&psk), (id.to_string(), psk))]

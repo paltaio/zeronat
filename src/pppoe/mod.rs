@@ -52,7 +52,7 @@ impl MacAddr {
     /// RNG fails.
     pub fn random_local() -> Result<MacAddr> {
         let mut b = [0u8; 6];
-        getrandom::getrandom(&mut b).map_err(|_| Error::Rng)?;
+        crate::secret::fill_bytes(&mut b).map_err(|_| Error::Rng)?;
         b[0] = (b[0] & 0xfe) | 0x02;
         Ok(MacAddr(b))
     }

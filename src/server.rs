@@ -512,7 +512,7 @@ pub(crate) struct Server {
 impl Server {
     fn capability() -> Result<Capability> {
         let mut capability = [0u8; crate::proto::CAPABILITY_LEN];
-        getrandom::getrandom(&mut capability)
+        crate::secret::fill_bytes(&mut capability)
             .map_err(|e| -> crate::Error { errf!("cannot read the system random source: {e}") })?;
         Ok(capability)
     }
@@ -1354,14 +1354,14 @@ fn tun_nat_plan(
     })
 }
 
-/// A booted server: the registry, the listeners it starts with, and the
-/// control address. The TUN NAT guard rides along so it lives as long as
-/// `run()`'s frame.
+/// The server owns both control sockets and keeps the TUN NAT guard alive
+/// until the accept loop exits.
 struct Boot {
     srv: Arc<Server>,
     listeners: Vec<ListenerSpec>,
-    bind_ip: Ipv4Addr,
-    control_port: u16,
+    udp_control: Arc<UdpSocket>,
+    tcp_control: TcpListener,
+    cookies: CookieJar,
     #[cfg(target_os = "linux")]
     _nat_guard: Option<netfilter::NatGuard>,
 }
@@ -1374,6 +1374,7 @@ const DISCOVERY_NOT_DISTINCT: &str =
 struct Credentials {
     clients: ClientCredentials,
     admin_psk: Option<[u8; 32]>,
+    #[cfg(feature = "dht")]
     discovery: Option<String>,
     discovery_psk: Option<[u8; 32]>,
 }
@@ -1412,6 +1413,7 @@ fn credentials(settings: &ServerSettings) -> Result<Credentials> {
     Ok(Credentials {
         clients,
         admin_psk,
+        #[cfg(feature = "dht")]
         discovery,
         discovery_psk,
     })
@@ -1508,17 +1510,19 @@ fn open_device(settings: &ServerSettings) -> Result<OpenedDevice> {
     Ok((tap, nat_guard))
 }
 
-/// Validate the settings, open the device, install NAT, start the DHT
-/// announcer and build the registry: everything `run()` does before it
-/// touches the network.
+/// Bind both control sockets and initialize admission before starting any tasks.
 #[inline(never)]
-fn boot(settings: ServerSettings) -> Result<Boot> {
+async fn boot(settings: ServerSettings) -> Result<Boot> {
     let Credentials {
         clients: authorized_clients,
         admin_psk,
+        #[cfg(feature = "dht")]
         discovery,
         discovery_psk,
     } = credentials(&settings)?;
+    let (udp_control, tcp_control) =
+        bind_control_sockets(&settings.bind.to_string(), settings.control_port).await?;
+    let cookies = CookieJar::new()?;
     #[cfg(target_os = "linux")]
     let (tap, _nat_guard) = open_device(&settings)?;
     #[cfg(not(target_os = "linux"))]
@@ -1556,8 +1560,6 @@ fn boot(settings: ServerSettings) -> Result<Boot> {
     }
 
     let ServerSettings {
-        bind: bind_ip,
-        control_port,
         server_id,
         listeners,
         routes,
@@ -1621,8 +1623,9 @@ fn boot(settings: ServerSettings) -> Result<Boot> {
     Ok(Boot {
         srv,
         listeners,
-        bind_ip,
-        control_port,
+        udp_control,
+        tcp_control,
+        cookies,
         #[cfg(target_os = "linux")]
         _nat_guard,
     })
@@ -1641,14 +1644,17 @@ async fn serve(settings: ServerSettings) -> Result<()> {
     // The TUN NAT guard inside `boot` tears the rules down when this future is
     // dropped: on the SIGTERM/SIGINT cancel in main, or on an early-return
     // error (the accept loop never returns normally).
+    let bind = settings.bind;
+    let control_port = settings.control_port;
     let Boot {
         srv,
         listeners,
-        bind_ip,
-        control_port,
+        udp_control,
+        tcp_control,
+        cookies,
         #[cfg(target_os = "linux")]
         _nat_guard,
-    } = boot(settings)?;
+    } = boot(settings).await?;
 
     // A configured forwarded port that is already in use must not kill the server:
     // log it and keep the others serving, as the single-listener path did.
@@ -1670,24 +1676,14 @@ async fn serve(settings: ServerSettings) -> Result<()> {
         crate::spawn(watch_clients(srv.clone(), path));
     }
 
-    let bind = bind_ip.to_string();
-    let (udp_control, l) = bind_control_sockets(&bind, control_port).await?;
     crate::elog!("udp control listening on {bind}:{control_port}");
-    {
-        let srv = srv.clone();
-        let udp_control = udp_control.clone();
-        crate::spawn(async move {
-            if let Err(e) = udp_control_listener(srv, udp_control).await {
-                crate::elog!("udp control listener stopped: {e}");
-            }
-        });
-    }
-
     crate::elog!("control listening on {bind}:{control_port}");
+    crate::spawn(udp_control_listener(srv.clone(), udp_control, cookies));
+
     loop {
         // A transient accept error (EMFILE, ECONNABORTED, ...) must not kill the
         // control loop or the process; log it, back off briefly, and keep serving.
-        let (sock, peer) = match l.accept().await {
+        let (sock, peer) = match tcp_control.accept().await {
             Ok(v) => v,
             Err(e) => {
                 crate::elog!("control accept error: {e}");
@@ -3284,14 +3280,13 @@ async fn bind_control_sockets(
     Ok((udp_control, tcp_control))
 }
 
-async fn udp_control_listener(srv: Arc<Server>, socket: Arc<UdpSocket>) -> Result<()> {
+async fn udp_control_listener(srv: Arc<Server>, socket: Arc<UdpSocket>, cookies: CookieJar) {
     // Each entry holds the session and the last time a datagram reached it. The
     // map only retains a source once a datagram from it routes to a valid conv,
     // and the periodic sweep evicts idle or conv-less entries, so the map cannot
     // grow without bound from stray/unroutable traffic on a public port.
     let mut sessions: HashMap<SocketAddr, (Arc<Session>, Instant)> = HashMap::new();
     let mut pending: HashMap<SocketAddr, PendingUdpAdmission> = HashMap::new();
-    let cookies = CookieJar::new()?;
     let mut buf = vec![0u8; 65535];
     let mut sweep = tokio::time::interval(UDP_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3818,6 +3813,65 @@ mod tests {
             extra,
             start + UDP_ADMISSION_TTL * 2,
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cookie_failure_releases_control_sockets_for_retry() {
+        let bind = Ipv4Addr::LOCALHOST;
+        let probe = TcpListener::bind((bind, 0)).await.unwrap();
+        let control_port = probe.local_addr().unwrap().port();
+        let settings = || ServerSettings {
+            bind,
+            control_port,
+            secret: "01".repeat(32),
+            discovery: None,
+            cli_clients: Vec::new(),
+            seed: None,
+            held_window: HELD_WINDOW,
+            admin_secret: None,
+            server_id: "test".into(),
+            tap: None,
+            tun: None,
+            dht: None,
+            listeners: Vec::new(),
+            routes: Vec::new(),
+            config_path: None,
+            file_id: None,
+            file_control: None,
+            file_seed: None,
+            file_admin_secret: None,
+            file_clients: Vec::new(),
+            file_exit: None,
+            file_exit_iface: None,
+        };
+        drop(probe);
+        let counters = crate::secret::test_hooks::Counters::default();
+        let _rng = counters.install("", "/dev/urandom", true);
+        counters.set("1");
+        let err = timeout(Duration::from_secs(1), run(settings()))
+            .await
+            .expect("server kept running without cookies")
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        drop(
+            bind_control_sockets(&bind.to_string(), control_port)
+                .await
+                .unwrap(),
+        );
+        counters.set("64");
+        let booted = boot(settings()).await.unwrap();
+        assert_eq!(
+            booted.udp_control.local_addr().unwrap().port(),
+            control_port
+        );
+        assert_eq!(
+            booted.tcp_control.local_addr().unwrap().port(),
+            control_port
+        );
     }
 
     #[tokio::test]

@@ -40,7 +40,7 @@ pub struct CookieJar {
 impl CookieJar {
     pub fn new() -> Result<Self> {
         let mut key = [0u8; 32];
-        getrandom::getrandom(&mut key).map_err(|e| -> crate::Error { e.to_string().into() })?;
+        crate::secret::fill_bytes(&mut key)?;
         Ok(CookieJar {
             key,
             epoch: Instant::now(),

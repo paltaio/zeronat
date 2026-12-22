@@ -685,7 +685,6 @@ dependencies = [
  "blake2",
  "chacha20poly1305",
  "ed25519-dalek",
- "getrandom",
  "hmac",
  "kcp",
  "libc",
@@ -727,6 +726,7 @@ name = "zeronat-secret"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "libc",
 ]
 
 [[package]]

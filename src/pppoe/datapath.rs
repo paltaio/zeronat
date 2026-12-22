@@ -226,7 +226,7 @@ impl<'a> PppoeDatapath<'a> {
     ) -> super::Result<Self> {
         let our_mac = MacAddr::random_local()?;
         let mut hu = [0u8; 4];
-        getrandom::getrandom(&mut hu).map_err(|_| super::Error::Rng)?;
+        crate::secret::fill_bytes(&mut hu).map_err(|_| super::Error::Rng)?;
         let host_uniq = Some(hu.to_vec());
         let discovery = Discovery::new(
             our_mac,

@@ -107,7 +107,7 @@ impl Node {
     pub async fn new() -> Result<Self> {
         let sock = UdpSocket::bind("0.0.0.0:0").await?;
         let mut id = [0u8; 20];
-        getrandom::getrandom(&mut id).map_err(|e| -> crate::Error { e.to_string().into() })?;
+        crate::secret::fill_bytes(&mut id)?;
         Ok(Node { sock, id })
     }
 

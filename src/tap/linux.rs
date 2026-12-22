@@ -428,7 +428,9 @@ mod tests {
 
     #[test]
     fn tunsetiff_constant_for_host_arch() {
-        // The build/test host is not MIPS, so the generic encoding applies.
+        #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+        assert_eq!(TUNSETIFF, 0x800454ca);
+        #[cfg(not(any(target_arch = "mips", target_arch = "mips64")))]
         assert_eq!(TUNSETIFF, 0x400454ca);
     }
 

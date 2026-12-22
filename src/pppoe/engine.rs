@@ -32,7 +32,7 @@ impl<'a> PppConfig<'a> {
     /// itself stays deterministic.
     pub fn with_random_magic(username: &'a [u8], password: &'a [u8]) -> Result<Self> {
         let mut b = [0u8; 4];
-        getrandom::getrandom(&mut b).map_err(|_| Error::Rng)?;
+        crate::secret::fill_bytes(&mut b).map_err(|_| Error::Rng)?;
         // A zero Magic-Number means "no magic" in RFC 1661 and would defeat the
         // liveness loopback guard (a peer that omits its magic replies with zero,
         // which must not read as our own magic). Force a nonzero value.
