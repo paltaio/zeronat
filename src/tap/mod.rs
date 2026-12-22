@@ -8,6 +8,26 @@
 
 use std::net::Ipv4Addr;
 
+#[derive(Clone, Debug)]
+pub struct RawConfig {
+    pub iface: String,
+    pub bridge: Option<String>,
+    pub ebtables: bool,
+    pub lock_dir: Option<std::path::PathBuf>,
+}
+
+pub fn validate_iface_name(name: &str) -> crate::Result<()> {
+    if !(1..=15).contains(&name.len())
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    {
+        return Err(errf!("invalid interface name {name:?}"));
+    }
+    Ok(())
+}
+
 /// L2 bridge-mode configuration parsed from the CLI.
 #[derive(Clone)]
 pub struct TapConfig {
@@ -32,6 +52,20 @@ pub mod bpf;
 mod linux;
 #[cfg(all(target_os = "linux", test))]
 pub(crate) mod netns_test;
+#[cfg(target_os = "linux")]
+pub mod raw_linux;
+#[cfg(target_os = "linux")]
+pub use raw_linux::{
+    discover_raw_exclusions, is_bridge_interface, RawPacket, RawStartupDiscovery, ReadOutcome,
+    TryTxOutcome, WanMacPool,
+};
+
+#[cfg(target_os = "linux")]
+pub enum BridgeDevice {
+    Tap(TapDevice),
+    Raw(RawPacket),
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{has_net_admin, TapDevice};
 #[cfg(all(target_os = "linux", test))]
