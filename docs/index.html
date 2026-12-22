@@ -676,6 +676,9 @@ ZERONAT_SECRET="$SECRET" ZERONAT_DISCOVERY_SECRET="$DISCOVERY" \
       <p><code>--announce-ip &lt;ip&gt;</code> overrides the detected IP and <code>--announce-port &lt;port&gt;</code>
       the announced port (default: the control port) when the server sits behind a port-forward. The client
       caches the last-known address and re-queries the DHT only when it stops working.</p>
+      <p>The server checks its public address every minute and republishes when it changes, so clients
+      find it again after a dynamic IP moves. With <code>--announce-ip</code> set it announces that
+      address and does not check.</p>
     </section>
 
     <section id="znpppoe">

@@ -5,7 +5,7 @@
 //! persisted cache letting the walk proceed when router DNS resolution fails.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
 use tokio::net::UdpSocket;
@@ -23,11 +23,18 @@ const BOOTSTRAP: &[&str] = &[
 const K: usize = 8;
 const ROUNDS: u8 = 6;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on one bootstrap host's name resolution.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const RECV_BUF: usize = 2048;
 /// Cap on persisted live DHT node addresses (6 bytes each on disk).
 const MAX_PERSISTED_NODES: usize = 64;
 /// Persisted nodes older than this are ignored, falling back to the routers.
 const NODE_CACHE_TTL: StdDuration = StdDuration::from_secs(24 * 3600);
+/// How many nodes one external address check asks.
+const ADDRESS_VOTERS: usize = 16;
+/// Matching answers an external address check needs, so one node reporting a
+/// wrong address does not count as a change.
+const ADDRESS_QUORUM: u32 = 2;
 
 /// A DHT contact and, once it has answered a `get`, its write token.
 #[derive(Clone)]
@@ -35,6 +42,17 @@ pub struct Contact {
     id: [u8; 20],
     addr: SocketAddrV4,
     token: Option<Vec<u8>>,
+}
+
+impl Contact {
+    /// A contact known only by address.
+    fn unknown(addr: SocketAddrV4) -> Self {
+        Contact {
+            id: [0u8; 20],
+            addr,
+            token: None,
+        }
+    }
 }
 
 /// A mutable item returned by `get`, pending signature verification by the caller.
@@ -45,12 +63,30 @@ pub struct Value {
     pub sig: [u8; 64],
 }
 
-/// Result of an iterative lookup: nodes to store at, any values found, and the
-/// IP those nodes reported seeing us from.
+/// Result of an iterative lookup: nodes to store at, any values found, the IP
+/// those nodes reported seeing us from, and the nodes that answered.
 pub struct Lookup {
     pub storers: Vec<Contact>,
     pub values: Vec<Value>,
     pub external_ip: Option<Ipv4Addr>,
+    pub live: Vec<SocketAddrV4>,
+}
+
+/// Where a lookup starts from: the bootstrap routers, and the file live nodes
+/// are kept in between lookups.
+#[derive(Clone)]
+pub struct Seeds {
+    pub routers: Vec<String>,
+    pub cache: Option<PathBuf>,
+}
+
+impl Seeds {
+    pub fn mainline(dir: Option<&Path>) -> Self {
+        Seeds {
+            routers: BOOTSTRAP.iter().map(|h| h.to_string()).collect(),
+            cache: dir.map(|d| d.join("dht-nodes")),
+        }
+    }
 }
 
 struct Parsed {
@@ -77,7 +113,7 @@ impl Node {
 
     /// Iteratively walk toward `target`, collecting write tokens, stored values,
     /// and BEP42 IP votes.
-    pub async fn lookup(&self, target: [u8; 20]) -> Result<Lookup> {
+    pub async fn lookup(&self, target: [u8; 20], seeds: &Seeds) -> Result<Lookup> {
         // Seed from previously live nodes and always fold in the bootstrap routers.
         // The routers are the dependable source of BEP42 external-IP votes (which the
         // server's announce needs to learn its own address) and of fresh, reachable
@@ -85,37 +121,47 @@ impl Node {
         // nodes can all be stale, and a cache-only lookup then fails to determine the
         // external IP or to reach the record's storers; the routers recover both.
         // Router DNS failure is tolerated as long as the cache still seeds the walk.
-        let mut seed = read_node_cache();
-        if let Ok(boot) = resolve_bootstrap().await {
-            seed.extend(boot);
-        }
+        let cache = seeds.cache.as_deref();
+        let mut seed = cache.map(read_node_cache).unwrap_or_default();
+        seed.extend(resolve_bootstrap(&seeds.routers).await);
         let mut deduped = Vec::new();
         seed.retain(|a| note(&mut deduped, *a));
         if seed.is_empty() {
             return Err("dht bootstrap resolution failed".into());
         }
-        let (lookup, live) = self.walk(&target, seed).await;
-        write_node_cache(&live);
+        let lookup = self.walk(&target, seed).await;
+        // An offline lookup hears from nobody; keep the nodes already on file.
+        if let Some(path) = cache.filter(|_| !lookup.live.is_empty()) {
+            write_node_cache(path, &lookup.live);
+        }
         Ok(lookup)
     }
 
-    /// The iterative walk from `seed`, then a final `get` over the K closest
-    /// contacts still lacking a write token. Returns the lookup result and the
-    /// live node addresses to persist for the next warm start.
-    async fn walk(
-        &self,
-        target: &[u8; 20],
-        seed: Vec<SocketAddrV4>,
-    ) -> (Lookup, Vec<SocketAddrV4>) {
-        let mut walk = Walk::default();
-        let mut current: Vec<Contact> = seed
-            .into_iter()
-            .map(|addr| Contact {
-                id: [0u8; 20],
-                addr,
-                token: None,
-            })
+    /// The address `nodes` see us from, or `None` when too few agree on one.
+    pub async fn external_ip(&self, nodes: &[SocketAddrV4]) -> Option<Ipv4Addr> {
+        let voters: Vec<Contact> = nodes
+            .iter()
+            .take(ADDRESS_VOTERS)
+            .map(|&addr| Contact::unknown(addr))
             .collect();
+        let mut votes = Vec::new();
+        for p in self.round(&voters, 0, &self.id, b"find_node").await {
+            if let Some(ip) = p.ip {
+                vote(&mut votes, ip);
+            }
+        }
+        votes
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .filter(|&(_, n)| n >= ADDRESS_QUORUM)
+            .map(|(ip, _)| ip)
+    }
+
+    /// The iterative walk from `seed`, then a final `get` over the K closest
+    /// contacts still lacking a write token.
+    async fn walk(&self, target: &[u8; 20], seed: Vec<SocketAddrV4>) -> Lookup {
+        let mut walk = Walk::default();
+        let mut current: Vec<Contact> = seed.into_iter().map(Contact::unknown).collect();
 
         for round in 0..ROUNDS {
             if current.is_empty() {
@@ -212,17 +258,9 @@ impl Node {
     }
 }
 
-/// Shared, target-independent cache of live DHT routing nodes (6 bytes each).
-fn node_cache_file() -> Option<PathBuf> {
-    Some(super::cache_dir()?.join("zeronat").join("dht-nodes"))
-}
-
 /// Read fresh cached node addresses; a missing, stale, or corrupt file is empty.
-fn read_node_cache() -> Vec<SocketAddrV4> {
-    let Some(path) = node_cache_file() else {
-        return Vec::new();
-    };
-    let fresh = std::fs::metadata(&path)
+fn read_node_cache(path: &Path) -> Vec<SocketAddrV4> {
+    let fresh = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
@@ -231,16 +269,13 @@ fn read_node_cache() -> Vec<SocketAddrV4> {
     if !fresh {
         return Vec::new();
     }
-    match std::fs::read(&path) {
+    match std::fs::read(path) {
         Ok(bytes) => decode_nodes(&bytes),
         Err(_) => Vec::new(),
     }
 }
 
-fn write_node_cache(nodes: &[SocketAddrV4]) {
-    let Some(path) = node_cache_file() else {
-        return;
-    };
+fn write_node_cache(path: &Path, nodes: &[SocketAddrV4]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -270,21 +305,18 @@ fn decode_nodes(b: &[u8]) -> Vec<SocketAddrV4> {
         .collect()
 }
 
-async fn resolve_bootstrap() -> Result<Vec<SocketAddrV4>> {
+/// The IPv4 addresses of the routers that resolve.
+async fn resolve_bootstrap(routers: &[String]) -> Vec<SocketAddrV4> {
     let mut out = Vec::new();
-    for host in BOOTSTRAP {
-        if let Ok(addrs) = tokio::net::lookup_host(host).await {
-            for a in addrs {
-                if let SocketAddr::V4(v4) = a {
-                    out.push(v4);
-                }
-            }
+    for host in routers {
+        if let Ok(Ok(addrs)) = timeout(DNS_TIMEOUT, tokio::net::lookup_host(host)).await {
+            out.extend(addrs.filter_map(|a| match a {
+                SocketAddr::V4(v4) => Some(v4),
+                SocketAddr::V6(_) => None,
+            }));
         }
     }
-    if out.is_empty() {
-        return Err("dht bootstrap resolution failed".into());
-    }
-    Ok(out)
+    out
 }
 
 /// What one lookup has gathered so far.
@@ -389,9 +421,8 @@ impl Walk {
         finalists
     }
 
-    /// The lookup result and the live node addresses to persist.
     #[inline(never)]
-    fn finish(mut self, target: &[u8; 20]) -> (Lookup, Vec<SocketAddrV4>) {
+    fn finish(mut self, target: &[u8; 20]) -> Lookup {
         self.storers.sort_by_key(|c| dist(&c.id, target));
         let mut kept = Vec::new();
         self.storers.retain(|c| note(&mut kept, c.addr));
@@ -410,14 +441,12 @@ impl Walk {
                 break;
             }
         }
-        (
-            Lookup {
-                storers: self.storers,
-                values: self.values,
-                external_ip,
-            },
+        Lookup {
+            storers: self.storers,
+            values: self.values,
+            external_ip,
             live,
-        )
+        }
     }
 }
 
@@ -619,7 +648,7 @@ mod tests {
         // ends immediately; only the final get can extract its write token and
         // its stored value.
         let node = Node::new().await.unwrap();
-        let (lookup, live) = node.walk(&[7u8; 20], vec![seed_addr]).await;
+        let lookup = node.walk(&[7u8; 20], vec![seed_addr]).await;
         responder.abort();
 
         assert_eq!(lookup.storers.len(), 1);
@@ -629,7 +658,7 @@ mod tests {
         assert_eq!(lookup.values.len(), 1);
         assert_eq!(lookup.values[0].v, b"payload".to_vec());
         assert_eq!(lookup.values[0].seq, 5);
-        assert!(live.contains(&seed_addr));
+        assert!(lookup.live.contains(&seed_addr));
     }
 
     #[test]

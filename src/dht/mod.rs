@@ -10,23 +10,27 @@ mod bencode;
 mod bep44;
 mod node;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use ed25519_dalek::SigningKey;
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, Duration, Instant};
 
 use crate::Result;
-use node::Node;
+use node::{Node, Seeds};
 
 const REPUBLISH_INTERVAL: Duration = Duration::from_secs(600);
-/// Until the first successful publish, retry on this short delay so a server that
-/// boots before the network is up gets discovered in seconds, not ~10 minutes.
-const COLD_START_BACKOFF: Duration = Duration::from_secs(2);
-const COLD_START_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// First delay after a publish that failed or that no node stored. It doubles up
+/// to `RETRY_BACKOFF_MAX`, so a server that boots or changes address before its
+/// network is up is announced soon after the network returns.
+const RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Gap between checks of the public address while a record is published. Clients
+/// cannot find a server whose address changed until it publishes again.
+const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// A cached server address older than this is ignored, forcing a fresh DHT
 /// resolve so a stale-but-accepting old IP cannot pin the client forever.
 const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -138,37 +142,10 @@ fn accept(id: &Identity, val: &node::Value) -> Option<SocketAddr> {
     Some(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
-/// Publish the server address once. With `announce_ip` unset, the IP is the one
-/// the DHT reports seeing us from (BEP42). Returns the announced IP and the
-/// number of nodes that stored the record.
-async fn publish(
-    id: &Identity,
-    announce_ip: Option<Ipv4Addr>,
-    port: u16,
-) -> Result<(Ipv4Addr, usize)> {
-    // Persist the seq before the put so a crash between persist and put still
-    // leaves the next boot with a strictly higher seq, never a re-used one.
-    let seq = next_seq(now_unix(), read_seq(id));
-    write_seq(id, seq);
-    let node = Node::new().await?;
-    let lookup = node.lookup(id.target).await?;
-    let ip = announce_ip
-        .or(lookup.external_ip)
-        .ok_or("could not determine external IP from the DHT; pass --announce-ip")?;
-    let (v, sig) = sealed_record(id, ip, port, seq);
-    let stored = node
-        .put(&id.pubkey, Some(&id.salt), seq, &v, &sig, &lookup.storers)
-        .await;
-    Ok((ip, stored))
-}
-
-/// Resolve the server's current address from the DHT.
-pub async fn resolve(id: &Identity) -> Result<SocketAddr> {
-    let node = Node::new().await?;
-    let values = node.lookup(id.target).await?.values;
-    // The accepted value with the highest seq; among equals, the first found.
+/// The accepted value with the highest seq; among equals, the first found.
+fn newest(id: &Identity, values: &[node::Value]) -> Option<(i64, SocketAddr)> {
     let mut best: Option<(i64, SocketAddr)> = None;
-    for val in &values {
+    for val in values {
         if best.is_some_and(|(seq, _)| seq >= val.seq) {
             continue;
         }
@@ -176,12 +153,125 @@ pub async fn resolve(id: &Identity) -> Result<SocketAddr> {
             best = Some((val.seq, addr));
         }
     }
-    best.map(|(_, addr)| addr)
+    best
+}
+
+/// Resolve the server's current address from the DHT.
+pub async fn resolve(id: &Identity) -> Result<SocketAddr> {
+    let seeds = Seeds::mainline(state_dir().as_deref());
+    let node = Node::new().await?;
+    let values = node.lookup(id.target, &seeds).await?.values;
+    newest(id, &values)
+        .map(|(_, addr)| addr)
         .ok_or_else(|| "no valid DHT record found".into())
 }
 
-/// Republish the server address forever, refreshing the IP each cycle so a
-/// changed WAN address propagates within one interval.
+/// What one publish did.
+struct Published {
+    ip: Ipv4Addr,
+    /// How many nodes stored the record.
+    stored: usize,
+    /// Nodes that answered the lookup, asked later for our public address.
+    live: Vec<SocketAddrV4>,
+}
+
+/// Publishes one server's address under its DHT identity.
+struct Announcer {
+    id: Identity,
+    /// The address to announce; unset announces the one the DHT sees us from.
+    announce_ip: Option<Ipv4Addr>,
+    port: u16,
+    seeds: Seeds,
+    seq_file: Option<PathBuf>,
+}
+
+impl Announcer {
+    /// Publish the server address once. With `announce_ip` unset, the IP is the
+    /// one the DHT reports seeing us from (BEP42).
+    async fn publish(&self) -> Result<Published> {
+        let id = &self.id;
+        let node = Node::new().await?;
+        let lookup = node.lookup(id.target, &self.seeds).await?;
+        let ip = self
+            .announce_ip
+            .or(lookup.external_ip)
+            .ok_or("could not determine external IP from the DHT; pass --announce-ip")?;
+        // Nodes refuse a seq below the one they hold, and resolvers take the
+        // highest. A host that boots with its clock behind and no persisted seq
+        // still has to outrank the record it published before.
+        let held = newest(id, &lookup.values).map_or(0, |(seq, _)| seq);
+        let last = self.seq_file.as_deref().map_or(0, read_seq);
+        let seq = next_seq(now_unix(), held.max(last));
+        // Persist the seq before the put so a crash between persist and put still
+        // leaves the next boot with a strictly higher seq, never a re-used one.
+        if let Some(path) = &self.seq_file {
+            write_seq(path, seq);
+        }
+        let (v, sig) = sealed_record(id, ip, self.port, seq);
+        let stored = node
+            .put(&id.pubkey, Some(&id.salt), seq, &v, &sig, &lookup.storers)
+            .await;
+        Ok(Published {
+            ip,
+            stored,
+            live: lookup.live,
+        })
+    }
+
+    /// Republish forever: every `REPUBLISH_INTERVAL`, as soon as the public
+    /// address changes, and on a growing backoff while publishing fails.
+    async fn run(&self) {
+        let mut backoff = RETRY_BACKOFF;
+        loop {
+            match self.publish().await {
+                Ok(done) => {
+                    crate::elog!(
+                        "dht: announced {}:{} to {} nodes",
+                        done.ip,
+                        self.port,
+                        done.stored
+                    );
+                    if done.stored > 0 {
+                        backoff = RETRY_BACKOFF;
+                        self.until_due(&done).await;
+                        continue;
+                    }
+                }
+                Err(e) => crate::elog!("dht: announce failed: {e}"),
+            }
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
+        }
+    }
+
+    /// Wait until the record `done` published is due again: a full interval, or
+    /// less when the DHT sees us from another address.
+    async fn until_due(&self, done: &Published) {
+        if self.announce_ip.is_some() {
+            return sleep(REPUBLISH_INTERVAL).await;
+        }
+        let due = Instant::now() + REPUBLISH_INTERVAL;
+        loop {
+            sleep(ADDRESS_CHECK_INTERVAL).await;
+            if Instant::now() >= due {
+                return;
+            }
+            // A new socket each time: one opened before the change can stay
+            // mapped to the old address by a NAT in front of this host.
+            let Ok(node) = Node::new().await else {
+                continue;
+            };
+            if let Some(ip) = node.external_ip(&done.live).await {
+                if ip != done.ip {
+                    crate::elog!("dht: public address changed from {} to {ip}", done.ip);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Keep the server address published for as long as the server runs.
 pub async fn announce_loop(discovery: &str, announce_ip: Option<Ipv4Addr>, port: u16) {
     let id = match Identity::derive(discovery) {
         Ok(id) => id,
@@ -190,42 +280,18 @@ pub async fn announce_loop(discovery: &str, announce_ip: Option<Ipv4Addr>, port:
             return;
         }
     };
-    // Until the first real publish, retry on a short, growing backoff so a boot
-    // that races the network recovers in seconds. After that, settle to the
-    // steady interval. A bootstrap/DNS failure returns Err and keeps us in the
-    // cold-start path; a put accepted by 0 nodes does not count as success.
-    let mut backoff = COLD_START_BACKOFF;
-    let mut warm = false;
-    loop {
-        let delay = match publish(&id, announce_ip, port).await {
-            Ok((ip, stored)) => {
-                crate::elog!("dht: announced {ip}:{port} to {stored} nodes");
-                if stored > 0 {
-                    warm = true;
-                }
-                if warm {
-                    REPUBLISH_INTERVAL
-                } else {
-                    backoff
-                }
-            }
-            Err(e) => {
-                crate::elog!("dht: announce failed: {e}");
-                if warm {
-                    REPUBLISH_INTERVAL
-                } else {
-                    backoff
-                }
-            }
-        };
-        if !warm {
-            backoff = (backoff * 2).min(COLD_START_BACKOFF_MAX);
-        }
-        sleep(delay).await;
-    }
+    let dir = state_dir();
+    let announcer = Announcer {
+        announce_ip,
+        port,
+        seeds: Seeds::mainline(dir.as_deref()),
+        seq_file: dir.map(|d| seq_file(&d, &id)),
+        id,
+    };
+    announcer.run().await;
 }
 
-pub(super) fn cache_dir() -> Option<PathBuf> {
+fn cache_dir() -> Option<PathBuf> {
     // A service manager that provisions a persistent, writable state directory wins:
     // systemd exports STATE_DIRECTORY when the unit declares `StateDirectory=`. A
     // daemon runs with no HOME/XDG_CACHE_HOME, so without this the cache silently has
@@ -256,31 +322,30 @@ pub(super) fn cache_dir() -> Option<PathBuf> {
     None
 }
 
+/// The directory every DHT file lives in.
+fn state_dir() -> Option<PathBuf> {
+    Some(cache_dir()?.join("zeronat"))
+}
+
 fn cache_file(id: &Identity) -> Option<PathBuf> {
-    Some(
-        cache_dir()?
-            .join("zeronat")
-            .join(crate::secret::hex(&id.target)),
-    )
+    Some(state_dir()?.join(crate::secret::hex(&id.target)))
 }
 
 /// Per-identity seq counter, stored alongside the address cache.
-fn seq_file(id: &Identity) -> Option<PathBuf> {
-    Some(cache_file(id)?.with_extension("seq"))
+fn seq_file(dir: &Path, id: &Identity) -> PathBuf {
+    dir.join(crate::secret::hex(&id.target))
+        .with_extension("seq")
 }
 
 /// Last persisted seq, or 0 if the file is missing or corrupt.
-fn read_seq(id: &Identity) -> i64 {
-    seq_file(id)
-        .and_then(|p| std::fs::read_to_string(p).ok())
+fn read_seq(path: &Path) -> i64 {
+    std::fs::read_to_string(path)
+        .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
-fn write_seq(id: &Identity, seq: i64) {
-    let Some(path) = seq_file(id) else {
-        return;
-    };
+fn write_seq(path: &Path, seq: i64) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -444,19 +509,235 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("seq");
         // Missing file reads as 0.
-        let read = |p: &std::path::Path| -> i64 {
-            std::fs::read_to_string(p)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(0)
-        };
         let _ = std::fs::remove_file(&path);
-        assert_eq!(read(&path), 0);
-        std::fs::write(&path, "7").unwrap();
-        assert_eq!(read(&path), 7);
+        assert_eq!(read_seq(&path), 0);
+        write_seq(&path, 7);
+        assert_eq!(read_seq(&path), 7);
         // Corrupt content reads as 0.
         std::fs::write(&path, "not-a-number").unwrap();
-        assert_eq!(read(&path), 0);
+        assert_eq!(read_seq(&path), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What every node of a fake DHT on loopback shares: the address it reports
+    /// callers from, whether it answers at all, and the record it stores.
+    struct FakeDht {
+        sees: Ipv4Addr,
+        online: bool,
+        record: Option<node::Value>,
+    }
+
+    type Shared = std::sync::Arc<std::sync::Mutex<FakeDht>>;
+
+    const OLD: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    const NEW: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
+
+    /// The reply to one query. A put below the stored seq is refused, as BEP44
+    /// has nodes do.
+    fn fake_reply(dht: &Shared, node_id: u8, query: &[u8]) -> Option<Vec<u8>> {
+        use bencode::{decode, insert, Ben, Dict};
+
+        let mut dht = dht.lock().unwrap();
+        if !dht.online {
+            return None;
+        }
+        let msg = decode(query)?;
+        let field = |d: &Ben, k: &[u8]| Some(d.get(k)?.bytes()?.to_vec());
+        let mut r = Dict::new();
+        insert(&mut r, b"id", Ben::Bytes(vec![node_id; 20]));
+        let mut refused = false;
+        match msg.get(b"q")?.bytes()? {
+            b"get" => {
+                insert(&mut r, b"token", Ben::Bytes(b"tok".to_vec()));
+                if let Some(rec) = &dht.record {
+                    insert(&mut r, b"k", Ben::Bytes(rec.k.to_vec()));
+                    insert(&mut r, b"seq", Ben::Int(rec.seq));
+                    insert(&mut r, b"sig", Ben::Bytes(rec.sig.to_vec()));
+                    insert(&mut r, b"v", Ben::Bytes(rec.v.clone()));
+                }
+            }
+            b"put" => {
+                let a = msg.get(b"a")?;
+                let seq = a.get(b"seq")?.int()?;
+                refused = dht.record.as_ref().is_some_and(|rec| seq < rec.seq);
+                if !refused {
+                    dht.record = Some(node::Value {
+                        k: field(a, b"k")?.try_into().ok()?,
+                        seq,
+                        v: field(a, b"v")?,
+                        sig: field(a, b"sig")?.try_into().ok()?,
+                    });
+                }
+            }
+            _ => {}
+        }
+        let mut d = Dict::new();
+        let mut ip = dht.sees.octets().to_vec();
+        ip.extend_from_slice(&6881u16.to_be_bytes());
+        insert(&mut d, b"ip", Ben::Bytes(ip));
+        insert(&mut d, b"t", Ben::Bytes(field(&msg, b"t")?));
+        if refused {
+            let e = vec![Ben::Int(302), Ben::Bytes(b"seq too low".to_vec())];
+            insert(&mut d, b"e", Ben::List(e));
+            insert(&mut d, b"y", Ben::Bytes(b"e".to_vec()));
+        } else {
+            insert(&mut d, b"r", Ben::Dict(r));
+            insert(&mut d, b"y", Ben::Bytes(b"r".to_vec()));
+        }
+        Some(Ben::Dict(d).encode())
+    }
+
+    /// Start a two-node fake DHT and an announcer that bootstraps from it.
+    async fn fake_dht() -> (Shared, Announcer) {
+        let dht: Shared = std::sync::Arc::new(std::sync::Mutex::new(FakeDht {
+            sees: OLD,
+            online: true,
+            record: None,
+        }));
+        let mut routers = Vec::new();
+        for node_id in [1u8, 2] {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            routers.push(sock.local_addr().unwrap().to_string());
+            let dht = dht.clone();
+            crate::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                    if let Some(reply) = fake_reply(&dht, node_id, &buf[..n]) {
+                        sock.send_to(&reply, from).await.unwrap();
+                    }
+                }
+            });
+        }
+        let announcer = Announcer {
+            id: Identity::derive(&"a".repeat(64)).unwrap(),
+            announce_ip: None,
+            port: 2222,
+            seeds: Seeds {
+                routers,
+                cache: None,
+            },
+            seq_file: None,
+        };
+        (dht, announcer)
+    }
+
+    /// The address a client would resolve from the stored record.
+    fn stored_ip(dht: &Shared) -> Option<IpAddr> {
+        let id = Identity::derive(&"a".repeat(64)).unwrap();
+        let dht = dht.lock().unwrap();
+        accept(&id, dht.record.as_ref()?).map(|a| a.ip())
+    }
+
+    /// How long until the stored record names `ip`, up to `limit`.
+    async fn until_stored(dht: &Shared, ip: Ipv4Addr, limit: Duration) -> Duration {
+        let start = Instant::now();
+        while stored_ip(dht) != Some(IpAddr::V4(ip)) {
+            assert!(
+                start.elapsed() < limit,
+                "{ip} not published within {limit:?}"
+            );
+            sleep(Duration::from_secs(1)).await;
+        }
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_address_is_published_before_the_next_interval() {
+        let (dht, announcer) = fake_dht().await;
+        let task = crate::spawn(async move { announcer.run().await });
+        until_stored(&dht, OLD, Duration::from_secs(30)).await;
+
+        dht.lock().unwrap().sees = NEW;
+        until_stored(&dht, NEW, ADDRESS_CHECK_INTERVAL * 2).await;
+        task.abort();
+    }
+
+    // The WAN drops for longer than a republish interval and returns with
+    // another address, so the announce in between fails after earlier ones
+    // succeeded.
+    #[tokio::test(start_paused = true)]
+    async fn address_changed_across_an_outage_is_published_soon_after_it_ends() {
+        let (dht, announcer) = fake_dht().await;
+        let task = crate::spawn(async move { announcer.run().await });
+        until_stored(&dht, OLD, Duration::from_secs(30)).await;
+
+        dht.lock().unwrap().online = false;
+        sleep(REPUBLISH_INTERVAL + Duration::from_secs(90)).await;
+        {
+            let mut dht = dht.lock().unwrap();
+            dht.online = true;
+            dht.sees = NEW;
+        }
+        until_stored(&dht, NEW, RETRY_BACKOFF_MAX * 2).await;
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_address_is_not_republished_early() {
+        let (dht, announcer) = fake_dht().await;
+        let task = crate::spawn(async move { announcer.run().await });
+        until_stored(&dht, OLD, Duration::from_secs(30)).await;
+
+        dht.lock().unwrap().record = None;
+        let waited = until_stored(&dht, OLD, REPUBLISH_INTERVAL * 2).await;
+        assert!(waited > REPUBLISH_INTERVAL - ADDRESS_CHECK_INTERVAL);
+        task.abort();
+    }
+
+    // A host that boots with its clock behind and no seq on disk publishes over
+    // a record from before the reboot, whose seq is ahead of that clock.
+    #[tokio::test(start_paused = true)]
+    async fn publish_outranks_a_record_ahead_of_the_clock() {
+        let (dht, announcer) = fake_dht().await;
+        let ahead = now_unix() + 18 * 24 * 3600;
+        let (v, sig) = sealed_record(&announcer.id, OLD, 2222, ahead);
+        {
+            let mut dht = dht.lock().unwrap();
+            dht.sees = NEW;
+            dht.record = Some(node::Value {
+                k: announcer.id.pubkey,
+                seq: ahead,
+                v,
+                sig,
+            });
+        }
+
+        let done = announcer.publish().await.unwrap();
+        assert_eq!((done.ip, done.stored), (NEW, 2));
+        assert_eq!(stored_ip(&dht), Some(IpAddr::V4(NEW)));
+        assert_eq!(dht.lock().unwrap().record.as_ref().unwrap().seq, ahead + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_lookup_keeps_the_saved_nodes() {
+        let (dht, mut announcer) = fake_dht().await;
+        let dir = std::env::temp_dir().join(format!("zeronat-nodes-{}", std::process::id()));
+        let cache = dir.join("dht-nodes");
+        announcer.seeds.cache = Some(cache.clone());
+        announcer.publish().await.unwrap();
+        let saved = std::fs::read(&cache).unwrap();
+        assert_eq!(saved.len(), 2 * 6);
+
+        dht.lock().unwrap().online = false;
+        assert!(announcer.publish().await.is_err());
+        assert_eq!(std::fs::read(&cache).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // One node naming another address is not a change; it takes two.
+    #[tokio::test(start_paused = true)]
+    async fn external_ip_needs_two_matching_votes() {
+        let (dht, announcer) = fake_dht().await;
+        let nodes: Vec<SocketAddrV4> = announcer
+            .seeds
+            .routers
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let node = Node::new().await.unwrap();
+        assert_eq!(node.external_ip(&nodes[..1]).await, None);
+        assert_eq!(node.external_ip(&nodes).await, Some(OLD));
+        dht.lock().unwrap().online = false;
+        assert_eq!(node.external_ip(&nodes).await, None);
     }
 }
