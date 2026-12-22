@@ -26,7 +26,7 @@ use crate::kcp::{BRIDGE_CONV, BRIDGE_ID};
 use crate::netfilter;
 use crate::noise::{
     server_handshake_remote, server_handshake_stateless_claim, AnnounceChallenge, AuthIdentity,
-    ClientCredentials, Noise, NoiseReader, NoiseWriter, StatelessNoise,
+    ClientAuth, ClientCredentials, Noise, NoiseReader, NoiseWriter, StatelessNoise,
 };
 #[cfg(target_os = "linux")]
 use crate::proto::BridgeEntry;
@@ -223,7 +223,7 @@ type RouteKey = (Ipv4Addr, Proto, u16);
 /// the options ride an `Arc` so the clone stays cheap.
 #[derive(Clone)]
 struct ClientHandle {
-    client_id: String,
+    auth: ClientAuth,
     tx: mpsc::Sender<Vec<u8>>,
     transport: ActiveTransport,
     fwd: Arc<HashMap<(Proto, u16), FwdOpt>>,
@@ -495,11 +495,11 @@ pub(crate) struct Server {
     file_control: Option<String>,
     file_seed: Option<String>,
     file_admin_secret: Option<String>,
-    file_clients: Mutex<Vec<config::CfgClient>>,
+    /// None uses --client. A runtime edit can explicitly select an empty list.
+    file_clients: Mutex<Option<Vec<config::CfgClient>>>,
     file_exit: Option<bool>,
     file_exit_iface: Option<String>,
-    /// Serializes config writes so two concurrent admin sessions never interleave
-    /// a save.
+    /// Excludes reloads and other edits until the current edit finishes saving.
     save_lock: tokio::sync::Mutex<()>,
     /// Software learning switch between the one server device and its client
     /// port(s). Built once in `run()` when a `--tap`/`--tun` device is opened;
@@ -591,7 +591,7 @@ impl Server {
         self.pending.lock().ok()?.insert(
             id,
             PendingStream {
-                client_id: handle.client_id.clone(),
+                client_id: handle.auth.client_id.clone(),
                 control_tx: handle.tx.clone(),
                 capability,
                 tx,
@@ -1629,7 +1629,7 @@ async fn boot(settings: ServerSettings) -> Result<Boot> {
         file_control,
         file_seed,
         file_admin_secret,
-        file_clients: Mutex::new(file_clients),
+        file_clients: Mutex::new((!file_clients.is_empty()).then_some(file_clients)),
         file_exit,
         file_exit_iface,
         save_lock: tokio::sync::Mutex::new(()),
@@ -1781,16 +1781,17 @@ pub(crate) async fn serve_stream(
         Err(_) => return Err("timed out waiting for role frame".into()),
     };
     match (auth_identity, Msg::decode(first)?) {
-        (AuthIdentity::Client(client_id), Msg::ClientHello { version, .. }) => {
+        (AuthIdentity::Client(auth), Msg::ClientHello { version, .. }) => {
             check_version(version)?;
             let (tx, mut cancelled, writer, heard) =
-                match register_client(&srv, &client_id, transport, peer, w)? {
+                match register_client(&srv, &auth, transport, peer, w)? {
                     Admit::Registered(registered) => registered,
                     Admit::Refused(mut w) => {
                         w.send(&Msg::ClientHelloRefuse.encode()).await.ok();
                         return Ok(());
                     }
                 };
+            let client_id = auth.client_id;
             // Drain inbound control frames. Any frame (Ping, ...) resets the
             // liveness deadline; reply to Ping with Pong so the client's own
             // deadline also keeps resetting. A timeout (no inbound frame for the
@@ -1818,7 +1819,7 @@ pub(crate) async fn serve_stream(
             admin.await
         }
         (
-            AuthIdentity::Client(client_id),
+            AuthIdentity::Client(auth),
             Msg::Data {
                 version,
                 id,
@@ -1829,7 +1830,7 @@ pub(crate) async fn serve_stream(
             #[cfg(target_os = "linux")]
             if id == BRIDGE_ID {
                 if let Some((handle, mut cancel)) =
-                    attach_bridge_stream(&srv, &client_id, capability, transport, peer)?
+                    attach_bridge_stream(&srv, &auth, capability, transport, peer)?
                 {
                     until_cancelled(bridge::switch_port_stream(handle, r, w), &mut cancel).await;
                 }
@@ -1838,7 +1839,7 @@ pub(crate) async fn serve_stream(
             // The peer address is only consumed by the linux-only switch above.
             #[cfg(not(target_os = "linux"))]
             let _ = &peer;
-            claim_data_stream(&srv, &client_id, id, capability, r, w)
+            claim_data_stream(&srv, &auth.client_id, id, capability, r, w)
         }
         (identity, other) => Err(errf!(
             "message {other:?} is not valid for {identity:?} authentication"
@@ -1913,7 +1914,7 @@ fn addr_label(addr: Option<SocketAddr>) -> String {
 #[inline(never)]
 fn register_client(
     srv: &Server,
-    client_id: &str,
+    auth: &ClientAuth,
     transport: ActiveTransport,
     peer: Option<SocketAddr>,
     mut w: crate::noise::NoiseWriter,
@@ -1921,13 +1922,17 @@ fn register_client(
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
     let (cancel, cancelled) = watch::channel(false);
     let heard = Arc::new(Mutex::new(Instant::now()));
-    let bridge_capability = Server::capability()?;
+    let client_id = auth.client_id.as_str();
     // Check and register in one lock acquisition, so two hellos for one id
     // cannot both find the slot free. A superseded handle's routing slot is
     // reclaimed immediately; the old reader self-reaps.
+    let bridge_capability;
     let superseded = {
         let mut clients = srv.clients.lock().unwrap();
-        if let Some(held) = clients.get(client_id) {
+        if !auth.matches(&srv.client_credentials()) {
+            return Ok(Admit::Refused(w));
+        }
+        if let Some(held) = clients.get(client_id).filter(|held| !*held.cancel.borrow()) {
             if held.heard.lock().unwrap().elapsed() < srv.held_window {
                 crate::elog!(
                     "client {client_id}: refused a connection from {}: the session from {} is live; \
@@ -1938,10 +1943,11 @@ fn register_client(
                 return Ok(Admit::Refused(w));
             }
         }
+        bridge_capability = Server::capability()?;
         clients.insert(
             client_id.to_string(),
             ClientHandle {
-                client_id: client_id.to_string(),
+                auth: auth.clone(),
                 tx: tx.clone(),
                 transport,
                 fwd: Arc::new(HashMap::new()),
@@ -2184,44 +2190,48 @@ fn handle_control_frame(
     }
 }
 
-/// Take the bridge lease a client's `Data` stream presents and open its
-/// switch port. `None` when the lease does not match or the server has no
-/// switch; the stream is closed either way.
 #[cfg(target_os = "linux")]
-#[inline(never)]
+fn claim_bridge<T>(
+    srv: &Server,
+    auth: &ClientAuth,
+    capability: Capability,
+    attach: impl FnOnce(&Arc<bridge::TapSwitch>) -> Result<T>,
+) -> Result<Option<(T, watch::Receiver<bool>)>> {
+    let Some(switch) = &srv.switch else {
+        return Ok(None);
+    };
+    let mut clients = srv
+        .clients
+        .lock()
+        .map_err(|_| "client registry lock poisoned")?;
+    let Some(handle) = clients.get_mut(&auth.client_id) else {
+        return Ok(None);
+    };
+    if handle.auth != *auth
+        || *handle.cancel.borrow()
+        || !auth.matches(&srv.client_credentials())
+        || handle.bridge_capability != Some(capability)
+    {
+        return Ok(None);
+    }
+    handle.bridge_capability = None;
+    let port = attach(switch)?;
+    Ok(Some((port, handle.cancel.subscribe())))
+}
+
+#[cfg(target_os = "linux")]
 fn attach_bridge_stream(
     srv: &Server,
-    client_id: &str,
+    auth: &ClientAuth,
     capability: Capability,
     transport: ActiveTransport,
     peer: Option<SocketAddr>,
 ) -> Result<Option<(bridge::SwitchHandle, watch::Receiver<bool>)>> {
-    let cancel = srv
-        .clients
-        .lock()
-        .map_err(|_| "client registry lock poisoned")?
-        .get_mut(client_id)
-        .and_then(|h| {
-            h.bridge_capability
-                .take_if(|expected| *expected == capability)
-                .map(|_| h.cancel.subscribe())
-        });
-    let Some(cancel) = cancel else {
-        return Ok(None);
-    };
-    let Some(switch) = srv.switch.clone() else {
-        return Ok(None);
-    };
-    match switch.add_port(transport_byte(transport), peer) {
-        Ok(handle) => {
-            handle.set_name(client_id);
-            Ok(Some((handle, cancel)))
-        }
-        Err(e) => {
-            crate::elog!("rejecting bridge stream: {e}");
-            Ok(None)
-        }
-    }
+    claim_bridge(srv, auth, capability, |switch| {
+        let handle = switch.add_port_with_auth(transport_byte(transport), peer, auth.clone())?;
+        handle.set_name(&auth.client_id);
+        Ok(handle)
+    })
 }
 
 /// Hand a client's `Data` stream to the public connection that opened it, or
@@ -2439,11 +2449,10 @@ impl Server {
     /// owned entries stay live in memory and are merely excluded from the file. The
     /// `[server]` table is preserved verbatim from the loaded file, so a CLI
     /// override of id/control is never baked into the saved config.
-    async fn persist(&self) -> Result<()> {
+    async fn persist_locked(&self) -> Result<()> {
         let Some(path) = self.config_path.clone() else {
             return Ok(());
         };
-        let _guard = self.save_lock.lock().await;
         let text = self.file_config_text();
         match tokio::task::spawn_blocking(move || config::save_atomic(&path, &text)).await {
             Ok(res) => res,
@@ -2486,7 +2495,12 @@ impl Server {
             control: self.file_control.clone(),
             seed: self.file_seed.clone(),
             admin_secret: self.file_admin_secret.clone(),
-            clients: self.file_clients.lock().unwrap().clone(),
+            clients: self
+                .file_clients
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default(),
             exit: self.file_exit,
             exit_iface: self.file_exit_iface.clone(),
             listeners,
@@ -2517,9 +2531,8 @@ impl Server {
 
     /// Edit the `[[clients]]` list and apply the result: rebuild the credential
     /// table and drop the live sessions whose credential was removed or
-    /// changed. With no `[[clients]]` the edit starts from the `--client`
-    /// entries, which the list then carries. A failed edit, or a list that
-    /// does not resolve, changes nothing.
+    /// changed. Only an empty config reload restores the initial CLI fallback.
+    /// A failed edit or an invalid list leaves the credentials unchanged.
     #[inline(never)]
     fn update_clients(
         &self,
@@ -2527,29 +2540,39 @@ impl Server {
         edit: &mut dyn FnMut(&mut Vec<config::CfgClient>) -> Result<()>,
     ) -> Result<()> {
         let mut list = self.file_clients.lock().unwrap();
-        let mut next = if list.is_empty() {
-            self.cli_clients.clone()
-        } else {
-            list.clone()
-        };
+        let mut next = list.as_ref().unwrap_or(&self.cli_clients).clone();
         edit(&mut next)?;
-        let specs = client_specs(&next, &self.cli_clients, self.seed.as_ref())?;
+        let fallback = source == "config" && next.is_empty();
+        let specs = if fallback {
+            client_specs(&[], &self.cli_clients, self.seed.as_ref())?
+        } else {
+            client_specs(&next, &[], self.seed.as_ref())?
+        };
         let table = Arc::new(client_table(
             &specs,
             self.admin_psk.as_ref(),
             self.discovery_psk.as_ref(),
         )?);
-        let old = std::mem::replace(
-            &mut *self.client_credentials.write().unwrap(),
-            table.clone(),
-        );
-        *list = next;
-        drop(list);
-
         let by_id = |t: &ClientCredentials| -> HashMap<String, [u8; 32]> {
             t.values().map(|(id, psk)| (id.clone(), *psk)).collect()
         };
-        let (old, new) = (by_id(&old), by_id(&table));
+        let new = by_id(&table);
+        // Registration and bridge claims take these locks in the same order.
+        let clients = self.clients.lock().unwrap();
+        let old = std::mem::replace(&mut *self.client_credentials.write().unwrap(), table);
+        for (id, handle) in clients.iter() {
+            if new
+                .get(id)
+                .is_none_or(|psk| crate::hash::blake2s(&[psk]) != handle.auth.cred_fingerprint)
+            {
+                handle.cancel.send_replace(true);
+            }
+        }
+        drop(clients);
+        *list = (!fallback).then_some(next);
+        drop(list);
+
+        let old = by_id(&old);
         let mut added: Vec<&str> = new
             .keys()
             .filter(|id| !old.contains_key(*id))
@@ -2582,12 +2605,6 @@ impl Server {
             return Ok(());
         }
         crate::elog!("{source}: clients changed: {}", summary.join("; "));
-        let clients = self.clients.lock().unwrap();
-        for id in removed.iter().chain(&changed) {
-            if let Some(handle) = clients.get(*id) {
-                handle.cancel.send(true).ok();
-            }
-        }
         Ok(())
     }
 
@@ -2612,6 +2629,7 @@ async fn watch_clients(srv: Arc<Server>, path: PathBuf) {
     let mut watch = crate::filewatch::FileWatch::new(&path);
     loop {
         watch.changed().await;
+        let _guard = srv.save_lock.lock().await;
         srv.reload_clients(&path);
     }
 }
@@ -2632,6 +2650,7 @@ async fn apply_mutation(srv: &Arc<Server>, req: Msg) -> (bool, String) {
             None => (false, format!("client `{client_id}` is not connected")),
         };
     }
+    let _guard = srv.save_lock.lock().await;
     let applied = match req {
         Msg::AddListener {
             bind_ip,
@@ -2744,6 +2763,11 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
                 .iter()
                 .position(|c| c.id == client_id)
                 .ok_or_else(|| errf!("no client `{client_id}`"))?;
+            if list.len() == 1 && srv.config_path.is_some() && !srv.cli_clients.is_empty() {
+                return Err(errf!(
+                    "cannot remove the last client: an empty config would restore --client entries"
+                ));
+            }
             list.remove(at);
             Ok(())
         }),
@@ -2754,7 +2778,7 @@ fn apply_sync_mutation(srv: &Server, req: Msg) -> Result<()> {
 /// Persist after an applied mutation and map the outcome to an admin `(ok, msg)`.
 /// A runtime-only node never writes, so this is `(true, "")` there too.
 async fn save_after_mutation(srv: &Arc<Server>) -> (bool, String) {
-    match srv.persist().await {
+    match srv.persist_locked().await {
         Ok(()) => (true, String::new()),
         Err(e) => (
             false,
@@ -3221,7 +3245,7 @@ fn park_udp_source(
             pending.insert(
                 id,
                 UdpPending {
-                    client_id: handle.client_id.clone(),
+                    client_id: handle.auth.client_id.clone(),
                     control_tx: handle.tx.clone(),
                     capability,
                     public_socket: socket.clone(),
@@ -3437,12 +3461,13 @@ fn dispatch_accepted(
                 )
                 .await;
                 drop(permit);
-                if let Ok(Ok((client_id, id, capability, noise))) = handshake {
+                if let Ok(Ok((auth, id, capability, noise))) = handshake {
                     #[cfg(target_os = "linux")]
                     if conv == BRIDGE_CONV {
-                        accept_bridge(srv, sess2, conv, &client_id, capability, noise, src).await;
+                        accept_bridge(srv, sess2, conv, &auth, capability, noise, src).await;
                         return;
                     }
+                    let client_id = auth.client_id;
                     if let Some(pair_id) = srv.take_probe(id, &client_id, &capability) {
                         let probe: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
                             Box::pin(accept_probe(srv, sess2, conv, pair_id, id, noise, src));
@@ -3662,50 +3687,28 @@ async fn accept_bridge(
     srv: Arc<Server>,
     sess: Arc<Session>,
     conv: u32,
-    client_id: &str,
+    auth: &ClientAuth,
     capability: Capability,
     noise: StatelessNoise,
     src: SocketAddr,
 ) {
-    let Some(switch) = srv.switch.clone() else {
-        return;
-    };
-    let (client_id, mut cancel) = {
-        let Ok(mut clients) = srv.clients.lock() else {
-            crate::elog!("rejecting bridge conv: client registry lock poisoned");
-            return;
-        };
-        // The lease belongs to the authenticated client alone; a capability
-        // presented under any other credential claims nothing.
-        let Some(handle) = clients
-            .get_mut(client_id)
-            .filter(|handle| handle.bridge_capability == Some(capability))
-        else {
-            return;
-        };
-        handle.bridge_capability = None;
-        (client_id.to_string(), handle.cancel.subscribe())
-    };
-    // One bridge port per session. A second concurrent bridge attach in the same
-    // session is anomalous; refuse it so two ports never learn and ping-pong the
-    // same client's MAC. The guard releases on every exit path below.
-    let Some(_bridge_guard) = sess.try_attach_bridge() else {
-        return;
-    };
-    // Register the tag before the port exists: the router drops a datagram whose
-    // tag is unregistered, and the client's first frame (the one that proves its
-    // port) can arrive before the attach returns. `_guard` keeps the session
-    // counted live for the whole bridge and drops the registration on every exit
-    // path below.
-    let (inbound, _guard) = sess.register_dgram(conv);
-    let handle = match switch.add_dgram_port(src) {
-        Ok(h) => h,
+    let claim = claim_bridge(&srv, auth, capability, |switch| {
+        let bridge_guard = sess.try_attach_bridge().ok_or("bridge already attached")?;
+        // Register the tag before the port can receive its first frame.
+        let (inbound, guard) = sess.register_dgram(conv);
+        let handle = switch.add_dgram_port_with_auth(src, auth.clone())?;
+        handle.set_name(&auth.client_id);
+        Ok((bridge_guard, guard, inbound, handle))
+    });
+    // Unregister the datagram tag before another bridge can claim this session.
+    let ((_bridge_guard, _guard, inbound, handle), mut cancel) = match claim {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return,
         Err(e) => {
             crate::elog!("rejecting bridge conv: {e}");
             return;
         }
     };
-    handle.set_name(&client_id);
     let noise = Arc::new(noise);
     let tx = DgramTx::new(sess.send_tx(), conv, noise.clone());
     let rx = DgramRx::new(inbound, noise);
@@ -4090,7 +4093,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
             file_control: None,
             file_seed: None,
             file_admin_secret: None,
-            file_clients: Mutex::new(Vec::new()),
+            file_clients: Mutex::new(None),
             file_exit: None,
             file_exit_iface: None,
             save_lock: tokio::sync::Mutex::new(()),
@@ -4147,7 +4150,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
 
         assert!(dispatch_first(
             srv,
-            AuthIdentity::Client("authorized".into()),
+            AuthIdentity::Client(ClientAuth::new("authorized", &test_psk())),
             Msg::AdminHello {
                 version: crate::identity::PROTO_VERSION,
                 mode: 0,
@@ -4155,6 +4158,231 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         )
         .await
         .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn credential_provenance_and_live_revocation_across_stages() {
+        use crate::noise::{client_handshake_remote, AuthRole};
+        use crate::tap::{RawPacket, WanMacPool};
+        use std::os::unix::net::UnixDatagram;
+
+        async fn handshake(srv: &Server, psk: &[u8; 32]) -> (Noise, ClientAuth, Noise) {
+            let (a, b) = tokio::io::duplex(8192);
+            let table = srv.client_credentials();
+            let (client, server) = tokio::join!(
+                client_handshake_remote(a, psk, AuthRole::Client),
+                server_handshake_remote(b, &table, None)
+            );
+            let (AuthIdentity::Client(auth), noise) = server.unwrap() else {
+                panic!()
+            };
+            assert_eq!(auth.cred_fingerprint, crate::hash::blake2s(&[psk]));
+            (client.unwrap(), auth, noise)
+        }
+
+        let id = "station";
+        let psk = crate::noise::derive_psk(&crate::secret::encode([1; 32]));
+        let add = || Msg::AddClient {
+            client_id: id.into(),
+            secret: Some([1; 32]),
+        };
+        let change = |remove| {
+            if remove {
+                Msg::RemoveClient {
+                    client_id: id.into(),
+                }
+            } else {
+                Msg::SetClientSecret {
+                    client_id: id.into(),
+                    secret: Some([2; 32]),
+                }
+            }
+        };
+        let reset = || Msg::SetClientSecret {
+            client_id: id.into(),
+            secret: Some([1; 32]),
+        };
+        let peer = "127.0.0.1:9000".parse().unwrap();
+        for remove in [false, true] {
+            for udp in [false, true] {
+                let mut srv = test_server();
+                let (sender, wan) = UnixDatagram::pair().unwrap();
+                sender.set_nonblocking(true).unwrap();
+                wan.set_nonblocking(true).unwrap();
+                let packet = RawPacket::test_socket(sender.into(), [2; 6], 1500).unwrap();
+                let (shutdown, rx) = watch::channel(false);
+                let (fatal, failure) = watch::channel(None);
+                let pool = WanMacPool::generate(&Default::default()).unwrap();
+                let (sw, reader) = bridge::TapSwitch::detached_raw(packet, pool, rx, fatal);
+                Arc::get_mut(&mut srv).unwrap().switch = Some(sw.clone());
+                let reader = crate::spawn(reader);
+                apply_sync_mutation(&srv, add()).unwrap();
+                let (_, stale, (_, w)) = handshake(&srv, &psk).await;
+                apply_sync_mutation(&srv, change(remove)).unwrap();
+                assert!(matches!(
+                    register_client(&srv, &stale, ActiveTransport::Tcp, None, w).unwrap(),
+                    Admit::Refused(_)
+                ));
+                assert!(srv.clients.lock().unwrap().is_empty());
+                apply_sync_mutation(&srv, if remove { add() } else { reset() }).unwrap();
+
+                for active in [false, true] {
+                    let ((mut cr, mut cw), auth, (r, w)) = handshake(&srv, &psk).await;
+                    let control = crate::spawn(serve_stream(
+                        srv.clone(),
+                        AuthIdentity::Client(auth.clone()),
+                        r,
+                        w,
+                        ActiveTransport::Tcp,
+                        Some(peer),
+                    ));
+                    cw.send(
+                        &Msg::ClientHello {
+                            version: crate::identity::PROTO_VERSION,
+                            client_id: "ignored".into(),
+                        }
+                        .encode(),
+                    )
+                    .await
+                    .unwrap();
+                    let Msg::ClientHelloAck {
+                        client_id,
+                        bridge_capability: cap,
+                    } = Msg::decode(cr.recv().await.unwrap()).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(client_id, id);
+                    let wrong = ClientAuth::new(id, &[3; 32]);
+                    assert!(
+                        attach_bridge_stream(&srv, &wrong, cap, ActiveTransport::Tcp, None)
+                            .unwrap()
+                            .is_none()
+                    );
+                    let (claim, client, noise) = bridge_claim(&srv, &psk, cap).await;
+                    assert_eq!(auth, claim);
+                    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    let sess = crate::kcp::session(socket, peer, 1);
+                    if !active {
+                        apply_sync_mutation(&srv, change(remove)).unwrap();
+                        assert!(
+                            attach_bridge_stream(&srv, &auth, cap, ActiveTransport::Tcp, None)
+                                .unwrap()
+                                .is_none()
+                        );
+                        accept_bridge(
+                            srv.clone(),
+                            sess.clone(),
+                            BRIDGE_CONV,
+                            &claim,
+                            cap,
+                            noise,
+                            peer,
+                        )
+                        .await;
+                        assert!(sw.ports_snapshot().is_empty());
+                        apply_sync_mutation(&srv, if remove { add() } else { reset() }).unwrap();
+                        assert!(
+                            attach_bridge_stream(&srv, &auth, cap, ActiveTransport::Tcp, None)
+                                .unwrap()
+                                .is_none()
+                        );
+                    } else {
+                        let ((_dr, mut dw), stream_auth, (r, w)) = handshake(&srv, &psk).await;
+                        let frame = crate::pppoe::discovery::build_padi([4; 6].into(), b"", None);
+                        let relay = if udp {
+                            let server = srv.clone();
+                            let session = sess.clone();
+                            let relay = crate::spawn(async move {
+                                accept_bridge(
+                                    server,
+                                    session,
+                                    BRIDGE_CONV,
+                                    &claim,
+                                    cap,
+                                    noise,
+                                    peer,
+                                )
+                                .await;
+                            });
+                            timeout(Duration::from_secs(1), async {
+                                while sw.ports_snapshot().is_empty() {
+                                    tokio::task::yield_now().await;
+                                }
+                            })
+                            .await
+                            .unwrap();
+                            let (tx, mut rx) = mpsc::channel(1);
+                            DgramTx::new(tx, BRIDGE_CONV, Arc::new(client))
+                                .send(&frame)
+                                .await
+                                .unwrap();
+                            crate::kcp::route(&sess, &rx.recv().await.unwrap().pkt);
+                            relay
+                        } else {
+                            let server = srv.clone();
+                            let relay = crate::spawn(async move {
+                                serve_stream(
+                                    server,
+                                    AuthIdentity::Client(stream_auth),
+                                    r,
+                                    w,
+                                    ActiveTransport::Tcp,
+                                    Some(peer),
+                                )
+                                .await
+                                .unwrap();
+                            });
+                            dw.send(
+                                &Msg::Data {
+                                    version: crate::identity::PROTO_VERSION,
+                                    id: BRIDGE_ID,
+                                    capability: cap,
+                                }
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                            dw.send(&frame).await.unwrap();
+                            relay
+                        };
+                        timeout(Duration::from_secs(1), async {
+                            while wan.recv(&mut [0; 2048]).is_err() {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        assert_eq!(sw.ports_snapshot()[0].macs, [[4; 6]]);
+                        assert!(
+                            attach_bridge_stream(&srv, &auth, cap, ActiveTransport::Tcp, None)
+                                .unwrap()
+                                .is_none()
+                        );
+                        apply_sync_mutation(&srv, change(remove)).unwrap();
+                        if !remove {
+                            shutdown.send_replace(true);
+                        }
+                        timeout(Duration::from_secs(1), relay)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert!(sw.ports_snapshot().is_empty());
+                    }
+                    sess.close();
+                    timeout(Duration::from_secs(1), control)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    assert!(srv.clients.lock().unwrap().is_empty());
+                }
+                shutdown.send_replace(true);
+                reader.await.unwrap();
+                assert!(failure.borrow().is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -4186,7 +4414,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
 
         dispatch_first(
             srv.clone(),
-            AuthIdentity::Client("attacker".into()),
+            AuthIdentity::Client(ClientAuth::new("attacker", &test_psk())),
             Msg::Data {
                 version: crate::identity::PROTO_VERSION,
                 id: 41,
@@ -4271,40 +4499,268 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
     }
 
     #[cfg(target_os = "linux")]
+    fn install_raw_switch(
+        srv: &mut Arc<Server>,
+    ) -> (watch::Sender<bool>, std::os::unix::net::UnixDatagram) {
+        use crate::tap::{RawPacket, WanMacPool};
+        let (sender, wan) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        wan.set_nonblocking(true).unwrap();
+        let packet = RawPacket::test_socket(sender.into(), [2; 6], 1500).unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let (fatal, _) = watch::channel(None);
+        let pool = WanMacPool::generate(&Default::default()).unwrap();
+        let (sw, reader) = bridge::TapSwitch::detached_raw(packet, pool, rx, fatal);
+        drop(reader);
+        Arc::get_mut(srv).unwrap().switch = Some(sw);
+        (shutdown, wan)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn bridge_claim(
+        srv: &Server,
+        psk: &[u8; 32],
+        cap: Capability,
+    ) -> (ClientAuth, StatelessNoise, StatelessNoise) {
+        let table = srv.client_credentials();
+        let (a, b) = tokio::io::duplex(8192);
+        let (client, server) = tokio::join!(
+            crate::noise::client_handshake_stateless_claim(a, psk, BRIDGE_ID, &cap),
+            server_handshake_stateless_claim(b, &table, &[])
+        );
+        let (auth, id, token, noise) = server.unwrap();
+        assert_eq!(id, BRIDGE_ID);
+        assert_eq!(token, cap);
+        (auth, client.unwrap(), noise)
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn client_session_cannot_claim_another_clients_bridge() {
-        let srv = test_server();
-        let capability = [7; crate::proto::CAPABILITY_LEN];
-        register_peer_client(&srv, "victim", None);
-        srv.clients
-            .lock()
-            .unwrap()
-            .get_mut("victim")
-            .unwrap()
-            .bridge_capability = Some(capability);
-
-        dispatch_first(
-            srv.clone(),
-            AuthIdentity::Client("attacker".into()),
-            Msg::Data {
-                version: crate::identity::PROTO_VERSION,
-                id: BRIDGE_ID,
-                capability,
-            },
+        let mut srv = test_server();
+        let (_shutdown, _wan) = install_raw_switch(&mut srv);
+        let sw = srv.switch.as_ref().unwrap();
+        let peer = "127.0.0.1:9000".parse().unwrap();
+        let (_ar, _aw, _a, ack) = hello_control(&srv, "owner", peer).await;
+        let Msg::ClientHelloAck {
+            bridge_capability: cap,
+            ..
+        } = ack
+        else {
+            panic!()
+        };
+        let (_br, _bw, _b) = connect_control(&srv, "other", peer).await;
+        let (other, _, noise) = bridge_claim(&srv, &crate::noise::derive_psk("other"), cap).await;
+        assert_eq!(other.client_id, "other");
+        assert!(
+            attach_bridge_stream(&srv, &other, cap, ActiveTransport::Tcp, None)
+                .unwrap()
+                .is_none()
+        );
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sess = crate::kcp::session(socket, peer, 1);
+        timeout(
+            Duration::from_secs(1),
+            accept_bridge(
+                srv.clone(),
+                sess.clone(),
+                BRIDGE_CONV,
+                &other,
+                cap,
+                noise,
+                peer,
+            ),
         )
         .await
         .unwrap();
+        assert!(sw.ports_snapshot().is_empty());
+        let owner = ClientAuth::new("owner", &crate::noise::derive_psk("owner"));
+        let port = attach_bridge_stream(&srv, &owner, cap, ActiveTransport::Tcp, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sw.ports_snapshot().len(), 1);
+        drop(port);
+        sess.close();
+    }
 
-        assert_eq!(
-            srv.clients
-                .lock()
-                .unwrap()
-                .get("victim")
-                .unwrap()
-                .bridge_capability,
-            Some(capability),
-            "a client session consumed another client's bridge claim"
+    fn cli_settings() -> ServerSettings {
+        let mut settings = test_settings(Ipv4Addr::LOCALHOST, 0);
+        settings.cli_clients.push(config::CfgClient {
+            id: "station".into(),
+            secret: Some(crate::secret::encode([2; 32])),
+        });
+        settings
+    }
+
+    fn remove_station() -> Msg {
+        Msg::RemoveClient {
+            client_id: "station".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn config_rejects_last_client_removal_with_cli_fallback() {
+        let path = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        let mut settings = cli_settings();
+        settings.config_path = Some(path.clone());
+        std::fs::write(&path, "[server]\n").unwrap();
+        let srv = boot(settings).await.unwrap().srv;
+        let auth = ClientAuth::new(
+            "station",
+            &crate::noise::derive_psk(&crate::secret::encode([2; 32])),
         );
+        let (ok, error) = apply_mutation(&srv, remove_station()).await;
+        assert!(!ok && error.contains("--client"));
+        assert!(auth.matches(&srv.client_credentials()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[server]\n");
+        let _guard = srv.save_lock.lock().await;
+        srv.reload_clients(&path);
+        assert!(auth.matches(&srv.client_credentials()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn runtime_last_cli_removal_revokes_bridge_and_allows_same_session_reattach() {
+        let mut srv = boot(cli_settings()).await.unwrap().srv;
+        let (_shutdown, wan) = install_raw_switch(&mut srv);
+        let sw = srv.switch.as_ref().unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = "127.0.0.1:9000".parse().unwrap();
+        let sess = crate::kcp::session(socket, peer, 1);
+        for key in [2, 3] {
+            if key == 3 {
+                assert!(
+                    apply_mutation(
+                        &srv,
+                        Msg::AddClient {
+                            client_id: "station".into(),
+                            secret: Some([key; 32]),
+                        }
+                    )
+                    .await
+                    .0
+                );
+            }
+            let psk = crate::noise::derive_psk(&crate::secret::encode([key; 32]));
+            let (_r, _w, control, ack) = hello_with_psk(&srv, "station", peer, psk).await;
+            let Msg::ClientHelloAck {
+                bridge_capability: cap,
+                ..
+            } = ack
+            else {
+                panic!()
+            };
+            let (auth, client, noise) = bridge_claim(&srv, &psk, cap).await;
+            let server = srv.clone();
+            let session = sess.clone();
+            let relay = crate::spawn(async move {
+                accept_bridge(server, session, BRIDGE_CONV, &auth, cap, noise, peer).await;
+            });
+            timeout(Duration::from_secs(1), async {
+                while sw.ports_snapshot().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let (tx, mut rx) = mpsc::channel(1);
+                let frame = crate::pppoe::discovery::build_padi([4; 6].into(), b"", None);
+                DgramTx::new(tx, BRIDGE_CONV, Arc::new(client))
+                    .send(&frame)
+                    .await
+                    .unwrap();
+                crate::kcp::route(&sess, &rx.recv().await.unwrap().pkt);
+                while wan.recv(&mut [0; 2048]).is_err() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(sw.ports_snapshot()[0].macs, [[4; 6]]);
+            let (checked, mut result) = oneshot::channel();
+            let session = Arc::downgrade(&sess);
+            sess.before_bridge_removal(move || {
+                let session = session.upgrade().unwrap();
+                checked.send(session.try_attach_bridge().is_none()).unwrap();
+            });
+            assert!(apply_mutation(&srv, remove_station()).await.0);
+            assert!(srv.client_credentials().is_empty());
+            timeout(Duration::from_secs(1), relay)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                result.try_recv().unwrap(),
+                "bridge slot released before tag removal"
+            );
+            timeout(Duration::from_secs(1), control)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(sw.ports_snapshot().is_empty());
+            assert!(srv.clients.lock().unwrap().is_empty());
+            assert!(!apply_mutation(&srv, remove_station()).await.0);
+            assert!(srv.client_credentials().is_empty());
+        }
+        sess.close();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn watcher_cannot_restore_credentials_during_concurrent_saves() {
+        let dir = std::env::temp_dir().join(crate::secret::generate().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let mut srv = test_server();
+        Arc::get_mut(&mut srv).unwrap().config_path = Some(path.clone());
+        let watcher = crate::spawn(watch_clients(srv.clone(), path.clone()));
+        tokio::task::yield_now().await;
+
+        // Stop polling the first save after dispatching the blocking write.
+        // Its rename reaches the watcher before the save can release the lock.
+        let first = apply_mutation(
+            &srv,
+            Msg::AddClient {
+                client_id: "station".into(),
+                secret: Some([2; 32]),
+            },
+        );
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("save completed inline"),
+            _ = std::future::ready(()) => {}
+        }
+        timeout(Duration::from_secs(2), async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(config::load(&path).unwrap().clients.len(), 1);
+        let pending = srv.client_credentials();
+        let second = apply_mutation(&srv, remove_station());
+        tokio::pin!(second);
+        assert!(timeout(Duration::from_millis(600), &mut second)
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&pending, &srv.client_credentials()));
+        assert!(first.await.0);
+        assert!(second.await.0);
+        let saved = srv.client_credentials();
+        assert!(saved.is_empty());
+        assert!(config::load(&path).unwrap().clients.is_empty());
+        timeout(Duration::from_secs(2), async {
+            while Arc::ptr_eq(&saved, &srv.client_credentials()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(srv.client_credentials().is_empty());
+        watcher.abort();
+        assert!(watcher.await.unwrap_err().is_cancelled());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     // A peer that finishes the handshake then never sends its role frame must not
@@ -4332,7 +4788,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
             .expect("server handshake");
         let res = serve_stream(
             srv,
-            AuthIdentity::Client("authorized".into()),
+            AuthIdentity::Client(ClientAuth::new("authorized", &test_psk())),
             r,
             w,
             ActiveTransport::Tcp,
@@ -4411,7 +4867,7 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         srv.clients.lock().unwrap().insert(
             id.into(),
             ClientHandle {
-                client_id: id.into(),
+                auth: ClientAuth::new(id, &test_psk()),
                 tx: tx.clone(),
                 transport,
                 fwd: Arc::new(HashMap::new()),
@@ -4974,27 +5430,32 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
         client_id: &str,
         observed: SocketAddr,
     ) -> (NoiseReader, NoiseWriter, tokio::task::JoinHandle<()>, Msg) {
+        let psk = crate::noise::derive_psk(client_id);
+        Arc::make_mut(&mut srv.client_credentials.write().unwrap()).insert(
+            crate::noise::client_selector(&psk),
+            (client_id.to_string(), psk),
+        );
+        hello_with_psk(srv, client_id, observed, psk).await
+    }
+
+    async fn hello_with_psk(
+        srv: &Arc<Server>,
+        client_id: &str,
+        observed: SocketAddr,
+        psk: [u8; 32],
+    ) -> (NoiseReader, NoiseWriter, tokio::task::JoinHandle<()>, Msg) {
         let (client_io, server_io) = tokio::io::duplex(8192);
-        let psk = test_psk();
-        let srv2 = srv.clone();
-        let id = client_id.to_string();
+        let table = srv.client_credentials();
+        let (client, remote) = tokio::join!(
+            crate::noise::client_handshake_remote(client_io, &psk, crate::noise::AuthRole::Client),
+            server_handshake_remote(server_io, &table, None)
+        );
+        let (mut cr, mut cw) = client.unwrap();
+        let (identity, (r, w)) = remote.unwrap();
+        let srv = srv.clone();
         let server = crate::spawn(async move {
-            let (r, w) = crate::noise::server_handshake(server_io, &psk)
-                .await
-                .expect("server handshake");
-            let _ = serve_stream(
-                srv2,
-                AuthIdentity::Client(id),
-                r,
-                w,
-                ActiveTransport::Tcp,
-                Some(observed),
-            )
-            .await;
+            let _ = serve_stream(srv, identity, r, w, ActiveTransport::Tcp, Some(observed)).await;
         });
-        let (mut cr, mut cw) = crate::noise::client_handshake(client_io, &psk)
-            .await
-            .expect("client handshake");
         cw.send(
             &Msg::ClientHello {
                 version: crate::identity::PROTO_VERSION,
@@ -5457,39 +5918,8 @@ zn0\t00000000\t0150A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
     #[tokio::test]
     async fn peer_connect_before_announce_is_dropped() {
         let srv = test_server();
-        let (client_io, server_io) = tokio::io::duplex(8192);
-        let psk = test_psk();
-
-        let srv2 = srv.clone();
-        let server = crate::spawn(async move {
-            let (r, w) = crate::noise::server_handshake(server_io, &psk)
-                .await
-                .expect("server handshake");
-            let peer = Some("192.0.2.1:1".parse().unwrap());
-            let _ = serve_stream(
-                srv2,
-                AuthIdentity::Client("c".into()),
-                r,
-                w,
-                ActiveTransport::Tcp,
-                peer,
-            )
-            .await;
-        });
-
-        let (mut cr, mut cw) = crate::noise::client_handshake(client_io, &psk)
-            .await
-            .expect("client handshake");
-        cw.send(
-            &Msg::ClientHello {
-                version: crate::identity::PROTO_VERSION,
-                client_id: "c".into(),
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-        cr.recv().await.unwrap();
+        let (mut cr, mut cw, server) =
+            connect_control(&srv, "c", "192.0.2.1:1".parse().unwrap()).await;
         cw.send(
             &Msg::PeerConnect {
                 peer_id: test_identity("prov"),

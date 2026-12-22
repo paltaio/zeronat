@@ -168,6 +168,8 @@ pub(crate) struct Slot {
     tx: mpsc::Sender<Vec<u8>>,
     recycle: mpsc::Receiver<Vec<u8>>,
     spare: Vec<u8>,
+    #[cfg(all(test, target_os = "linux"))]
+    before_remove: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 /// What became of a packet handed to `Slot::deliver`.
@@ -189,6 +191,8 @@ impl Slot {
                 tx,
                 recycle,
                 spare: Vec::new(),
+                #[cfg(all(test, target_os = "linux"))]
+                before_remove: None,
             },
             Inbound {
                 rx,
@@ -426,7 +430,13 @@ pub struct ConvGuard {
 impl Drop for ConvGuard {
     fn drop(&mut self) {
         // std::sync::Mutex only, no .await in this scope: cannot block a runtime.
-        self.map.lock().unwrap().remove(&self.key);
+        let mut map = self.map.lock().unwrap();
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(probe) = map.get_mut(&self.key).and_then(|s| s.before_remove.take()) {
+            probe();
+        }
+        map.remove(&self.key);
+        drop(map);
         self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -579,6 +589,12 @@ impl Session {
 
     pub fn send_tx(&self) -> mpsc::Sender<Outbound> {
         self.send_tx.clone()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn before_bridge_removal(&self, probe: impl FnOnce() + Send + Sync + 'static) {
+        let mut dgrams = self.dgrams.lock().unwrap();
+        dgrams.get_mut(&BRIDGE_CONV).unwrap().before_remove = Some(Box::new(probe));
     }
 
     /// Claim this session's single bridge slot. Returns `Some(guard)` for the

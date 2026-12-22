@@ -44,6 +44,22 @@ use crate::pktinfo::LocalAddr;
 #[cfg(target_os = "linux")]
 use crate::tap::TapDevice;
 
+#[cfg(target_os = "linux")]
+mod raw;
+#[cfg(all(target_os = "linux", test))]
+mod raw_tests;
+
+#[cfg(target_os = "linux")]
+use crate::noise::ClientAuth;
+#[cfg(target_os = "linux")]
+use raw::{RawBridge, MAX_RAW_PORTS, RAW_PORT_QUEUE};
+
+#[cfg(target_os = "linux")]
+enum SwitchDevice {
+    Tap(Arc<TapDevice>),
+    Raw(Box<RawBridge>),
+}
+
 const TCP_BUF: usize = 16 * 1024;
 const UDP_BUF: usize = 65535;
 pub const UDP_IDLE: Duration = Duration::from_secs(120);
@@ -620,6 +636,7 @@ impl PortStats {
 /// metadata and counters the fleet view reports.
 #[cfg(target_os = "linux")]
 struct SwitchPort {
+    auth: Option<ClientAuth>,
     out: mpsc::Sender<Vec<u8>>,
     cancel: Arc<Notify>,
     stats: Arc<PortStats>,
@@ -666,7 +683,8 @@ pub struct BridgePortInfo {
 /// packets untouched and egress learns nothing.
 #[cfg(target_os = "linux")]
 pub struct TapSwitch {
-    tap: Arc<TapDevice>,
+    device: SwitchDevice,
+    closed: AtomicBool,
     /// `true` for an L2 (TAP/Ethernet) device that supports MAC learning across
     /// many ports; `false` for an L3 (TUN) device, which serves one client only.
     is_l2: bool,
@@ -725,7 +743,7 @@ impl TapSwitch {
     /// spawned reader keeps its own reference to the device until the runtime
     /// gets around to cancelling it.
     pub fn detached(tap: Arc<TapDevice>, is_l2: bool) -> Arc<Self> {
-        Self::build(tap, is_l2, false)
+        Self::build(SwitchDevice::Tap(tap), is_l2, false)
     }
 
     /// Build a detached L2 switch that carries frames between its own ports as
@@ -733,13 +751,14 @@ impl TapSwitch {
     /// switch: its consumers share one TAP port on the node's bridge, so a
     /// frame from one consumer to another never comes back from the kernel.
     pub(crate) fn segment(tap: Arc<TapDevice>) -> Arc<Self> {
-        Self::build(tap, true, true)
+        Self::build(SwitchDevice::Tap(tap), true, true)
     }
 
-    fn build(tap: Arc<TapDevice>, is_l2: bool, port_to_port: bool) -> Arc<Self> {
+    fn build(device: SwitchDevice, is_l2: bool, port_to_port: bool) -> Arc<Self> {
         let (recycle, returns) = mpsc::channel(SWITCH_RECYCLE_CAP);
         Arc::new(TapSwitch {
-            tap,
+            device,
+            closed: AtomicBool::new(false),
             is_l2,
             port_to_port,
             ports: Mutex::new(HashMap::new()),
@@ -750,9 +769,21 @@ impl TapSwitch {
         })
     }
 
+    pub fn close(&self) {
+        let ports = self.ports.lock().unwrap();
+        self.cancel_ports(&ports);
+    }
+
+    fn cancel_ports(&self, ports: &HashMap<u32, SwitchPort>) {
+        self.closed.store(true, Ordering::Release);
+        for port in ports.values() {
+            port.cancel.notify_one();
+        }
+    }
+
     /// Hand a frame buffer a port is done with back to the reader.
     fn reclaim(&self, frame: Vec<u8>) {
-        if frame.capacity() != 0 {
+        if matches!(self.device, SwitchDevice::Tap(_)) && frame.capacity() != 0 {
             let _ = self.recycle.try_send(frame);
         }
     }
@@ -762,6 +793,10 @@ impl TapSwitch {
     /// reap) and exit, ending the switch's inbound path. Each frame is read into
     /// a buffer a port handed back, or the one the last flood left over.
     pub async fn read_loop(self: Arc<Self>) {
+        let tap = match &self.device {
+            SwitchDevice::Tap(tap) => tap,
+            SwitchDevice::Raw(raw) => return raw.read_loop(&self).await,
+        };
         let mut returns = self
             .returns
             .lock()
@@ -773,10 +808,8 @@ impl TapSwitch {
             let mut frame = returns
                 .try_recv()
                 .unwrap_or_else(|_| std::mem::take(&mut spare));
-            if self.tap.read_frame_into(&mut frame).await.is_err() {
-                for port in self.ports.lock().unwrap().values() {
-                    port.cancel.notify_one();
-                }
+            if tap.read_frame_into(&mut frame).await.is_err() {
+                self.close();
                 return;
             }
             // Single-port fast path: with exactly one client attached, forward the
@@ -882,7 +915,16 @@ impl TapSwitch {
     /// Remove a port and purge every MAC it owned. Idempotent: a port already gone
     /// (e.g. dropped by its `SwitchHandle`) leaves the maps untouched.
     fn evict_port(&self, port_id: u32) {
-        self.ports.lock().unwrap().remove(&port_id);
+        {
+            let mut ports = self.ports.lock().unwrap();
+            if let Some(port) = ports.remove(&port_id) {
+                port.cancel.notify_one();
+            }
+            if let SwitchDevice::Raw(raw) = &self.device {
+                raw.evict(self, &ports, port_id);
+                return;
+            }
+        }
         self.macs
             .lock()
             .unwrap()
@@ -931,14 +973,18 @@ impl TapSwitch {
     /// Only an L2 switch learns and routes here: an L3 device's packets have no
     /// Ethernet header, so their leading bytes are an IP header, not addresses.
     async fn learn_and_write_egress(&self, frame: &[u8], port: u32) -> crate::Result<()> {
+        let tap = match &self.device {
+            SwitchDevice::Tap(tap) => tap,
+            SwitchDevice::Raw(raw) => return raw.write(self, frame, port).await,
+        };
         let Some((dst, src)) = dst_src(frame).filter(|_| self.is_l2) else {
-            return self.tap.write_frame(frame).await;
+            return tap.write_frame(frame).await;
         };
         self.learn(src, port);
         if self.port_to_port && self.forward_egress(dst, frame, port) {
             return Ok(());
         }
-        self.tap.write_frame(frame).await
+        tap.write_frame(frame).await
     }
 
     /// Route one egress frame among the other ports and report whether it is
@@ -991,7 +1037,16 @@ impl TapSwitch {
         transport: u8,
         peer: Option<SocketAddr>,
     ) -> crate::Result<SwitchHandle> {
-        self.attach(transport, peer, true)
+        self.attach(transport, peer, true, None)
+    }
+
+    pub fn add_port_with_auth(
+        self: &Arc<Self>,
+        transport: u8,
+        peer: Option<SocketAddr>,
+        auth: ClientAuth,
+    ) -> crate::Result<SwitchHandle> {
+        self.attach(transport, peer, true, Some(auth))
     }
 
     /// Attach a client whose bridge rides the datagram channel. The port starts
@@ -1000,7 +1055,15 @@ impl TapSwitch {
     /// never carries a frame. An unproven port does not hold a tun switch's
     /// single client slot: a fresh attach supersedes it.
     pub fn add_dgram_port(self: &Arc<Self>, peer: SocketAddr) -> crate::Result<SwitchHandle> {
-        self.attach(2, Some(peer), false)
+        self.attach(2, Some(peer), false, None)
+    }
+
+    pub fn add_dgram_port_with_auth(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+        auth: ClientAuth,
+    ) -> crate::Result<SwitchHandle> {
+        self.attach(2, Some(peer), false, Some(auth))
     }
 
     /// Build the port and admit it. The admission test and the insert happen
@@ -1011,15 +1074,31 @@ impl TapSwitch {
         transport: u8,
         peer: Option<SocketAddr>,
         proven: bool,
+        auth: Option<ClientAuth>,
     ) -> crate::Result<SwitchHandle> {
         let port_id = self.next_port.fetch_add(1, Ordering::Relaxed);
-        let (out_tx, out_rx) = mpsc::channel(SWITCH_PORT_CAP);
+        let capacity = match &self.device {
+            SwitchDevice::Raw(_) => RAW_PORT_QUEUE,
+            SwitchDevice::Tap(_) => SWITCH_PORT_CAP,
+        };
+        let (out_tx, out_rx) = mpsc::channel(capacity);
         let cancel = Arc::new(Notify::new());
         let stats = PortStats::new();
         let proven = Arc::new(AtomicBool::new(proven));
         let mut superseded: Vec<(u32, Arc<Notify>)> = Vec::new();
         {
             let mut ports = self.ports.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) || ports.contains_key(&port_id) {
+                return Err("switch port unavailable".into());
+            }
+            if let SwitchDevice::Raw(raw) = &self.device {
+                if raw.stopped() || ports.len() >= MAX_RAW_PORTS {
+                    return Err("raw bridge unavailable or full".into());
+                }
+                if auth.as_ref().is_none_or(|a| a.client_id.is_empty()) {
+                    return Err("raw bridge requires a client credential".into());
+                }
+            }
             if !self.is_l2 {
                 if ports.values().any(|p| p.proven.load(Ordering::Acquire)) {
                     return Err(
@@ -1031,6 +1110,7 @@ impl TapSwitch {
             ports.insert(
                 port_id,
                 SwitchPort {
+                    auth,
                     out: out_tx,
                     cancel: cancel.clone(),
                     stats: stats.clone(),
@@ -1073,6 +1153,9 @@ impl TapSwitch {
     /// The source MACs learned behind `port_id`, capped for display. Locks only the
     /// MAC table, so it never nests with the `ports` lock.
     fn macs_for(&self, port_id: u32) -> Vec<[u8; 6]> {
+        if let SwitchDevice::Raw(raw) = &self.device {
+            return raw.macs_for(port_id);
+        }
         self.macs
             .lock()
             .unwrap()

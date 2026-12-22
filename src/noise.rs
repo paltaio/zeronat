@@ -49,9 +49,38 @@ impl AuthRole {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub struct ClientAuth {
+    pub client_id: String,
+    pub cred_fingerprint: [u8; 32],
+}
+
+impl ClientAuth {
+    pub fn new(client_id: &str, psk: &[u8; 32]) -> Self {
+        Self {
+            client_id: client_id.to_owned(),
+            cred_fingerprint: crate::hash::blake2s(&[psk]),
+        }
+    }
+
+    pub(crate) fn matches(&self, credentials: &ClientCredentials) -> bool {
+        credentials.values().any(|(id, psk)| {
+            *id == self.client_id && self.cred_fingerprint == crate::hash::blake2s(&[psk])
+        })
+    }
+}
+
+impl std::fmt::Debug for ClientAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientAuth")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthIdentity {
-    Client(String),
+    Client(ClientAuth),
     Admin,
 }
 
@@ -670,7 +699,7 @@ async fn remote_responder(
     let (identity, psk) = match role {
         AuthRole::Client => {
             let (client_id, psk) = clients.get(&selector).ok_or("unknown client credential")?;
-            (AuthIdentity::Client(client_id.clone()), psk)
+            (AuthIdentity::Client(ClientAuth::new(client_id, psk)), psk)
         }
         AuthRole::Admin => (
             AuthIdentity::Admin,
@@ -1075,7 +1104,7 @@ pub async fn server_handshake_stateless_claim<S>(
     stream: S,
     clients: &ClientCredentials,
     reply: &[u8],
-) -> Result<(String, u64, crate::proto::Capability, StatelessNoise)>
+) -> Result<(ClientAuth, u64, crate::proto::Capability, StatelessNoise)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1086,7 +1115,7 @@ async fn claim_responder(
     mut stream: BoxStream,
     clients: &ClientCredentials,
     reply: &[u8],
-) -> Result<(String, u64, crate::proto::Capability, StatelessNoise)> {
+) -> Result<(ClientAuth, u64, crate::proto::Capability, StatelessNoise)> {
     let (role, selector, preface) = read_preface(&mut stream).await?;
     if role != AuthRole::Client {
         return Err("stateless claims require a client credential".into());
@@ -1102,7 +1131,7 @@ async fn claim_responder(
     let mut capability = [0; crate::proto::CAPABILITY_LEN];
     capability.copy_from_slice(&payload[8..]);
     Ok((
-        client_id.clone(),
+        ClientAuth::new(client_id, psk),
         id,
         capability,
         StatelessNoise::from_keys(keys),
@@ -1514,7 +1543,7 @@ mod tests {
             let (client, server) = tokio::join!(client, server);
             assert!(client.is_ok());
             let expected = match role {
-                AuthRole::Client => AuthIdentity::Client("client-a".into()),
+                AuthRole::Client => AuthIdentity::Client(ClientAuth::new("client-a", &client_psk)),
                 AuthRole::Admin => AuthIdentity::Admin,
             };
             assert_eq!(server.unwrap().0, expected);
@@ -1605,7 +1634,7 @@ mod tests {
                 .unwrap();
         assert_eq!(reply, b"observed");
         let (client_id, id, got_capability, srv) = server.await.unwrap().unwrap();
-        assert_eq!(client_id, "client-b");
+        assert_eq!(client_id, ClientAuth::new("client-b", &b_psk));
         assert_eq!(id, 42);
         assert_eq!(got_capability, capability);
 

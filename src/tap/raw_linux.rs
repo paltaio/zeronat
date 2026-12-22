@@ -28,7 +28,7 @@ impl WanMacPool {
         Self::generate_with(excluded, crate::secret::fill_bytes)
     }
 
-    fn generate_with(
+    pub(crate) fn generate_with(
         excluded: &HashSet<Mac>,
         mut fill: impl FnMut(&mut [u8]) -> io::Result<()>,
     ) -> Result<Self> {
@@ -926,6 +926,19 @@ fn recv_packet(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, u8)> {
 }
 
 impl RawPacket {
+    #[cfg(test)]
+    pub(crate) fn test_socket(fd: OwnedFd, iface_mac: Mac, iface_mtu: usize) -> Result<Self> {
+        attach_filter(fd.as_raw_fd(), &[])?;
+        Ok(Self {
+            fd: register_socket(fd)?,
+            ifindex: 0,
+            iface_mac,
+            iface_mtu,
+            down: AtomicBool::new(false),
+            drops: Drops::default(),
+        })
+    }
+
     pub fn open(iface: &str) -> Result<Self> {
         Self::open_with_cancel(iface, None)
     }

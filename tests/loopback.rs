@@ -2365,7 +2365,12 @@ async fn proxy_forward_refuses_headerless_open() {
                         zeronat::noise::server_handshake_remote(sock, &credentials, None)
                             .await
                             .expect("control handshake");
-                    assert_eq!(identity, zeronat::noise::AuthIdentity::Client("rpi".into()));
+                    assert_eq!(
+                        identity,
+                        zeronat::noise::AuthIdentity::Client(zeronat::noise::ClientAuth::new(
+                            "rpi", &psk
+                        ))
+                    );
                     let first = r.recv().await.expect("client hello");
                     if !matches!(Msg::decode(first), Ok(Msg::ClientHello { .. })) {
                         return; // drops open_sent_tx
@@ -5181,7 +5186,7 @@ async fn probe_resends_local_candidate_until_peer_info() {
                     let credentials = credentials.clone();
                     tokio::spawn(async move {
                         let reply = zeronat::proto::encode_sockaddr(src);
-                        let (_client_id, _id, _capability, noise) =
+                        let (auth, _id, _capability, noise) =
                             zeronat::noise::server_handshake_stateless_claim(
                                 stream,
                                 &credentials,
@@ -5189,6 +5194,7 @@ async fn probe_resends_local_candidate_until_peer_info() {
                             )
                             .await
                             .unwrap();
+                        assert_eq!(auth, zeronat::noise::ClientAuth::new("probe-client", &psk));
                         let (inbound, _guard) = sess.register_dgram(conv);
                         let mut rx =
                             zeronat::dgram::DgramRx::new(inbound, std::sync::Arc::new(noise));
