@@ -73,7 +73,9 @@ async fn handle(mut sock: TcpStream, selector: &Selector, handles: &[Handle]) ->
         Some(Err(Refusal::Down)) => {
             sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await?;
-            bail!("no live session");
+            let (host, port) = &req.target;
+            selector.refusals.note(format_args!("{host}:{port}"));
+            return Ok(());
         }
         Some(Err(Refusal::Denied)) | None => {
             sock.write_all(

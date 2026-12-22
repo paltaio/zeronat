@@ -16,6 +16,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::netstack::{Connect, Handle};
+use crate::refusals::Refusals;
 
 const CHAN_DEPTH: usize = 64;
 const CONNECT_WAIT: Duration = Duration::from_secs(35);
@@ -46,6 +47,8 @@ pub struct Selector {
     live: Vec<Arc<AtomicBool>>,
     rr: AtomicUsize,
     sticky: Mutex<HashMap<String, usize>>,
+    /// Connections either front end turned away with `Refusal::Down`.
+    pub refusals: Refusals,
 }
 
 impl Selector {
@@ -56,6 +59,7 @@ impl Selector {
             live,
             rr: AtomicUsize::new(0),
             sticky: Mutex::new(HashMap::new()),
+            refusals: Refusals::default(),
         }
     }
 

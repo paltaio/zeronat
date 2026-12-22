@@ -61,7 +61,8 @@ async fn handle(mut sock: TcpStream, selector: &Selector, handles: &[Handle]) ->
 
     let Some(idx) = idx else {
         reply(&mut sock, REP_NETWORK_UNREACHABLE).await?;
-        bail!("no live session for {target}");
+        selector.refusals.note(target);
+        return Ok(());
     };
     match proxy::connect(handles, idx, target).await {
         Ok(conn) => {

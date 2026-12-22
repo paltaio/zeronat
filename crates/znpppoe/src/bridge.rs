@@ -29,17 +29,24 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// secret.
 pub enum Target {
     Host(SocketAddr),
-    Dht(Arc<zeronat::dht::Identity>),
+    Dht {
+        id: Box<zeronat::dht::Identity>,
+        /// The address last logged, so a retry against the same one is silent.
+        logged: Option<SocketAddr>,
+    },
 }
 
 impl Target {
     pub fn new(host: Option<&str>, dht: bool, discovery: Option<&str>) -> Result<Target> {
         if dht {
             let discovery = discovery.context("ZN_DISCOVERY_SECRET env is required with --dht")?;
-            Ok(Target::Dht(Arc::new(
-                zeronat::dht::Identity::derive(discovery)
-                    .map_err(|e| anyhow!("invalid ZN_DISCOVERY_SECRET: {e}"))?,
-            )))
+            Ok(Target::Dht {
+                id: Box::new(
+                    zeronat::dht::Identity::derive(discovery)
+                        .map_err(|e| anyhow!("invalid ZN_DISCOVERY_SECRET: {e}"))?,
+                ),
+                logged: None,
+            })
         } else {
             let h = host.context("--host IP:PORT or --dht is required")?;
             Ok(Target::Host(h.parse().with_context(|| {
@@ -49,27 +56,31 @@ impl Target {
     }
 
     /// Resolve to a concrete address, using the DHT cache when present.
-    pub async fn resolve(&self) -> Result<SocketAddr> {
+    pub async fn resolve(&mut self) -> Result<SocketAddr> {
         match self {
             Target::Host(a) => Ok(*a),
-            Target::Dht(id) => {
-                if let Some(a) = zeronat::dht::read_cache(id) {
-                    return Ok(a);
+            Target::Dht { id, logged } => {
+                let addr = match zeronat::dht::read_cache(id) {
+                    Some(a) => a,
+                    None => {
+                        let a = zeronat::dht::resolve(id)
+                            .await
+                            .map_err(|e| anyhow!("dht resolve: {e}"))?;
+                        zeronat::dht::write_cache(id, a);
+                        a
+                    }
+                };
+                if logged.replace(addr) != Some(addr) {
+                    eprintln!("znpppoe: server address from dht: {addr}");
                 }
-                eprintln!("znpppoe: resolving server via dht...");
-                let a = zeronat::dht::resolve(id)
-                    .await
-                    .map_err(|e| anyhow!("dht resolve: {e}"))?;
-                eprintln!("znpppoe: dht resolved server to {a}");
-                zeronat::dht::write_cache(id, a);
-                Ok(a)
+                Ok(addr)
             }
         }
     }
 
     /// Drop a stale cached address so the next `resolve` re-queries the DHT.
     pub fn invalidate(&self) {
-        if let Target::Dht(id) = self {
+        if let Target::Dht { id, .. } = self {
             zeronat::dht::clear_cache(id);
         }
     }

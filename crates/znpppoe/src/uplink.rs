@@ -156,7 +156,7 @@ impl Dialer {
     }
 
     /// One resolve-and-dial attempt.
-    async fn attempt(&self) -> Result<Bridge> {
+    async fn attempt(&mut self) -> Result<Bridge> {
         let addr = self.target.resolve().await?;
         bridge::connect(addr, &self.credential, &self.client_id)
             .await
@@ -164,7 +164,7 @@ impl Dialer {
                 // A cached DHT address that stopped answering is re-resolved on
                 // the next attempt.
                 self.target.invalidate();
-                e.context("tunnel connect failed")
+                e.context(format!("tunnel connect to {addr} failed"))
             })
     }
 }

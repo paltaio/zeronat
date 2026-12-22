@@ -9,6 +9,7 @@ mod driver;
 mod httpproxy;
 mod netstack;
 mod proxy;
+mod refusals;
 mod socks5;
 mod uplink;
 
@@ -407,7 +408,11 @@ async fn main() -> Result<()> {
             handles.clone(),
             conns.clone()
         ),
-        httpproxy::serve(cfg.http_listen, selector, handles, conns),
+        httpproxy::serve(cfg.http_listen, selector.clone(), handles, conns),
+        async {
+            selector.refusals.report().await;
+            Ok(())
+        },
         driver_exit(driver),
     )?;
     Ok(())
