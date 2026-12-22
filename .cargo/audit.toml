@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # AVX-512 backend of curve25519-dalek 4.x. That code compiles only on a
+    # nightly toolchain with the simd backend: release binaries are nightly with
+    # the serial backend, and the znpppoe image builds on stable. Remove this
+    # with the upgrade to curve25519-dalek 5.
+    "RUSTSEC-2026-0620",
+]
