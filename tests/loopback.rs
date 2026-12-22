@@ -88,12 +88,15 @@ fn cli_settings(control: u16, tcp: Vec<u16>, udp: Vec<u16>) -> ServerSettings {
         seed: None,
         held_window: Duration::ZERO,
         server_id: "0".into(),
+        raw: None,
+        exit_after: None,
         tap: None,
         tun: None,
         dht: None,
         listeners,
         routes: Vec::new(),
         config_path: None,
+        malformed_config: None,
         file_id: None,
         file_control: None,
         file_seed: None,
@@ -148,6 +151,102 @@ fn free_port() -> u16 {
             return port;
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn boot_exposes_device_before_serving() -> zeronat::Result<()> {
+    let mut settings = cli_settings(free_port(), vec![], vec![]);
+    settings.exit_after = Some(1);
+    let booted = zeronat::server::boot(settings)?;
+    assert!(booted.raw_fd().is_none());
+    booted.serve().await
+}
+
+#[cfg(unix)]
+#[test]
+fn single_worker_server_exits_on_deadline_and_sigterm_under_udp_load() {
+    use std::process::Command;
+    let dir = temp_config_dir("single-worker");
+    let log = dir.join("stderr");
+    for (deadline, forward) in [(true, false), (false, false), (true, true), (false, true)] {
+        let control = free_port();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zeronat"));
+        cmd.args([
+            "server",
+            "--workers",
+            "1",
+            "--bind",
+            "127.0.0.1",
+            "--control",
+        ])
+        .arg(control.to_string())
+        .args(["--secret", SECRET])
+        .stderr(std::fs::File::create(&log).unwrap());
+        let target = if forward {
+            let port = free_port();
+            cmd.arg("--udp").arg(port.to_string());
+            port
+        } else {
+            control
+        };
+        if deadline {
+            cmd.args(["--exit-after", "1"]);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let start = std::time::Instant::now();
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let mut sent = 0;
+        let mut terminated = None;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("server did not exit");
+            }
+            for _ in 0..256 {
+                socket.send_to(&[0; 64], ("127.0.0.1", target)).unwrap();
+                sent += 1;
+            }
+            if !deadline
+                && terminated.is_none()
+                && sent >= 8192
+                && std::fs::read_to_string(&log)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.contains("control listening on"))
+            {
+                assert_eq!(
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+                    0
+                );
+                terminated = Some(std::time::Instant::now());
+            }
+        };
+        if forward {
+            assert!(std::fs::read_to_string(&log)
+                .unwrap()
+                .contains(&format!("listener added: 127.0.0.1 udp {target}")));
+        }
+        assert!(sent >= 8192);
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(terminated.is_some(), !deadline);
+        if let Some(sent) = terminated {
+            assert!(sent.elapsed() < Duration::from_secs(1));
+        } else {
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("server exiting after --exit-after deadline"),
+            deadline
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1741,6 +1840,329 @@ fn temp_config_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn malformed_config_that_cannot_be_moved_uses_cli_credentials() {
+    let dir = temp_config_dir("malformed");
+    // The backup suffix exceeds NAME_MAX, but the temporary save name fits.
+    let path = dir.join("x".repeat(238));
+    std::fs::write(&path, "[broken").unwrap();
+    let control = free_port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zeronat"))
+        .args([
+            "server",
+            "--workers",
+            "1",
+            "--exit-after",
+            "2",
+            "--bind",
+            "127.0.0.1",
+            "--control",
+        ])
+        .arg(control.to_string())
+        .args([
+            "--secret",
+            SECRET,
+            "--admin-secret",
+            ADMIN_SECRET,
+            "--client",
+            &format!("a:{SECRET_B}"),
+            "--config",
+        ])
+        .arg(&path)
+        .spawn()
+        .unwrap();
+    let check = timeout(Duration::from_secs(3), async {
+        let (_reader, _writer) = client_hello(control, SECRET_B, "a").await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
+        let add = || Msg::AddClient {
+            client_id: "b".into(),
+            secret: Some(zeronat::secret::decode(SECRET_C).unwrap()),
+        };
+        assert_eq!(admin_mutate(control, add()).await, (true, String::new()));
+        assert!(credential_admitted(control, SECRET_C).await);
+        std::fs::write(&path, "[different").unwrap();
+        assert!(
+            !admin_mutate(
+                control,
+                Msg::RemoveClient {
+                    client_id: "b".into()
+                }
+            )
+            .await
+            .0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"[different");
+    })
+    .await;
+    assert!(child.wait().unwrap().success());
+    check.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn slow_config_read_applies_revocation_without_another_event() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = temp_config_dir("slow-read");
+    let path = dir.join("server.toml");
+    let control = free_port();
+    std::fs::write(
+        &path,
+        format!("[[clients]]\nid = \"a\"\nsecret = \"{SECRET_B}\"\n"),
+    )
+    .unwrap();
+    let mut settings = cli_settings(control, vec![], vec![]);
+    settings.config_path = Some(path.clone());
+    settings.file_clients = zeronat::config::load(&path).unwrap().clients;
+    let server = zeronat::server::boot(settings).unwrap();
+    let check = async {
+        let (mut reader, _writer) = client_hello(control, SECRET_B, "a").await;
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::fs::rename(&fifo, &path).unwrap();
+        let mut writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                    sleep(Duration::from_millis(5)).await
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        sleep(Duration::from_millis(1200)).await;
+        // Closing the writer must not send a second event for server.toml.
+        std::fs::rename(&path, &fifo).unwrap();
+        writeln!(writer, "[[clients]]\nid = \"b\"\nsecret = \"{SECRET_C}\"").unwrap();
+        drop(writer);
+        assert!(reader.recv().await.is_err());
+        assert!(!credential_admitted(control, SECRET_B).await);
+        assert!(credential_admitted(control, SECRET_C).await);
+    };
+    tokio::select! {
+        result = server.serve() => panic!("server stopped: {result:?}"),
+        result = timeout(Duration::from_secs(5), check) => result.unwrap(),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unreadable_config_blocks_startup_and_recovers_after_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = temp_config_dir("unreadable");
+    let path = dir.join("server.toml");
+    let control = free_port();
+    let entry = |secret: &str| format!("[[clients]]\nid = \"a\"\nsecret = \"{secret}\"\n");
+    std::fs::write(&path, entry(SECRET_B)).unwrap();
+    let load = || {
+        let mut settings = cli_settings(control, vec![], vec![]);
+        settings.config_path = Some(path.clone());
+        settings.file_clients = zeronat::config::load(&path).unwrap().clients;
+        zeronat::server::boot(settings).unwrap()
+    };
+    let chmod = |file: &Path, mode| {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let startup = load();
+    chmod(&path, 0o000);
+    let error = timeout(Duration::from_secs(1), startup.serve())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("Permission denied"));
+    chmod(&path, 0o644);
+    let server = load();
+    let check = async {
+        for (old, new, indirect) in [(SECRET_B, SECRET_C, false), (SECRET_C, SECRET_D, true)] {
+            let (mut reader, _writer) = client_hello(control, old, "a").await;
+            let replacement = dir.join("replacement");
+            std::fs::write(&replacement, entry(new)).unwrap();
+            chmod(&replacement, 0o000);
+            if indirect {
+                // Restoring the target's permissions sends no event for server.toml.
+                let link = dir.join("link");
+                std::os::unix::fs::symlink(&replacement, &link).unwrap();
+                std::fs::rename(link, &path).unwrap();
+            } else {
+                std::fs::rename(replacement, &path).unwrap();
+            }
+            sleep(Duration::from_millis(800)).await;
+            assert!(credential_admitted(control, old).await);
+            chmod(&path, 0o644);
+            timeout(Duration::from_secs(3), reader.recv())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(!credential_admitted(control, old).await);
+            assert!(credential_admitted(control, new).await);
+        }
+    };
+    tokio::select! {
+        result = server.serve() => panic!("server stopped: {result:?}"),
+        result = timeout(Duration::from_secs(10), check) => result.unwrap(),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn admin_save_preserves_external_revocation_before_watch_settles() {
+    let dir = temp_config_dir("admin-replace");
+    let path = dir.join("server.toml");
+    let control = free_port();
+    let entry =
+        |id: &str, secret: &str| format!("[[clients]]\nid = \"{id}\"\nsecret = \"{secret}\"\n");
+    let b = entry("b", SECRET_C);
+    let header = |secret: &str| format!("[server]\nadmin_secret = \"{secret}\"\n");
+    std::fs::write(&path, header(ADMIN_SECRET) + &entry("a", SECRET_B) + &b).unwrap();
+    let load = || {
+        let mut settings = cli_settings(control, vec![], vec![]);
+        settings.config_path = Some(path.clone());
+        let file = zeronat::config::load(&path).unwrap();
+        settings.file_clients = file.clients;
+        settings.admin_secret = file.admin_secret.clone();
+        settings.file_admin_secret = file.admin_secret;
+        settings.exit_after = Some(2);
+        zeronat::server::boot(settings).unwrap()
+    };
+    let check = async {
+        let (mut reader, _writer) = client_hello(control, SECRET_B, "a").await;
+        let add = || Msg::AddClient {
+            client_id: "c".into(),
+            secret: Some(zeronat::secret::decode(SECRET_D).unwrap()),
+        };
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, header(SECRET_E) + &b).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(admin_mutate(control, add()).await, (true, String::new()));
+        assert!(!credential_admitted(control, SECRET_B).await);
+        assert!(reader.recv().await.is_err());
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "[broken").unwrap();
+        assert!(
+            !admin_mutate(
+                control,
+                Msg::RemoveClient {
+                    client_id: "c".into()
+                }
+            )
+            .await
+            .0
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
+        std::fs::write(&path, saved).unwrap();
+    };
+    let (result, ()) = tokio::join!(load().serve(), async {
+        timeout(Duration::from_secs(4), check).await.unwrap()
+    });
+    result.unwrap();
+    let restart = load();
+    let check = async {
+        assert!(!credential_admitted(control, SECRET_B).await);
+        assert!(credential_admitted(control, SECRET_C).await);
+        assert!(credential_admitted(control, SECRET_D).await);
+        let sock = TcpStream::connect(("127.0.0.1", control)).await.unwrap();
+        zeronat::noise::client_handshake_remote(
+            sock,
+            &zeronat::noise::derive_psk(SECRET_E),
+            zeronat::noise::AuthRole::Admin,
+        )
+        .await
+        .expect("rotated admin credential rejected after restart");
+    };
+    let (result, ()) = tokio::join!(restart.serve(), check);
+    result.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn replaced_config_controls_first_handshake_and_invalid_edits_do_not_persist() {
+    let dir = temp_config_dir("replace-before-serve");
+    let path = dir.join("server.toml");
+    let entry = |secret: &str| format!("[[clients]]\nid = \"station\"\nsecret = \"{secret}\"\n");
+    std::fs::write(&path, entry(SECRET_B)).unwrap();
+    let control = free_port();
+    let load = || {
+        let mut settings = cli_settings(control, vec![], vec![]);
+        settings.config_path = Some(path.clone());
+        settings.file_clients = zeronat::config::load(&path).unwrap().clients;
+        settings.exit_after = Some(1);
+        zeronat::server::boot(settings).unwrap()
+    };
+    let server = load();
+    let replacement = dir.join("new.toml");
+    let expected = entry(SECRET_C);
+    std::fs::write(&replacement, &expected).unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    let check = async {
+        assert!(!credential_admitted(control, SECRET_B).await);
+        assert!(credential_admitted(control, SECRET_C).await);
+        for mutation in [
+            Msg::AddClient {
+                client_id: "bad\tid".into(),
+                secret: Some(zeronat::secret::decode(SECRET_D).unwrap()),
+            },
+            Msg::SetRoute {
+                bind_ip: Ipv4Addr::LOCALHOST,
+                proto: Proto::Tcp,
+                port: 80,
+                client_id: "bad\r\nid".into(),
+            },
+        ] {
+            let (ok, reason) = admin_mutate(control, mutation).await;
+            assert!(!ok && reason.contains("control character"), "{reason}");
+            assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+        }
+        assert!(!credential_admitted(control, SECRET_D).await);
+        assert!(credential_admitted(control, SECRET_C).await);
+        assert!(fetch_snapshot(control).await.routes.is_empty());
+    };
+    let (result, ()) = timeout(Duration::from_secs(4), async {
+        tokio::join!(server.serve(), check)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let restart = load();
+    let (result, admitted) = tokio::join!(restart.serve(), credential_admitted(control, SECRET_C));
+    result.unwrap();
+    assert!(admitted);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn server_cli_refuses_invalid_client_ids_before_saving() {
+    let dir = temp_config_dir("invalid-cli-id");
+    let path = dir.join("server.toml");
+    std::fs::write(&path, "[server]\n").unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_zeronat"))
+        .args([
+            "server",
+            "--secret",
+            SECRET,
+            "--client",
+            &format!("bad\tid:{SECRET_B}"),
+            "--config",
+        ])
+        .arg(&path)
+        .args(["--workers", "1", "--exit-after", "1"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("control character"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"[server]\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Edits to the config file's `[[clients]]` apply to the running server: an
 /// added client can connect, and a removed one loses its live session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2128,8 +2550,46 @@ async fn runtime_node_does_not_persist() {
         .expect("runtime node persistence check did not complete within 30s");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_temp_file_creation_reports_error_and_keeps_live_route() {
+    let dir = temp_config_dir("save-failure");
+    let control = free_port();
+    let port = free_port();
+    let mut settings = cli_settings(control, vec![port], vec![]);
+    // The config name fits NAME_MAX, but the temporary filename exceeds it.
+    let path = dir.join("x".repeat(255));
+    std::fs::write(&path, "[server]\n").unwrap();
+    settings.config_path = Some(path.clone());
+    let server = zeronat::server::boot(settings).unwrap();
+    let check = async {
+        let (ok, reason) = admin_mutate(
+            control,
+            Msg::SetRoute {
+                bind_ip: Ipv4Addr::LOCALHOST,
+                proto: Proto::Tcp,
+                port,
+                client_id: "rpi-x".into(),
+            },
+        )
+        .await;
+        assert!(!ok && reason.contains("rejected config save"), "{reason}");
+        assert!(fetch_snapshot(control)
+            .await
+            .routes
+            .iter()
+            .any(|r| r.port == port));
+        assert_eq!(std::fs::read(&path).unwrap(), b"[server]\n");
+    };
+    tokio::select! {
+        result = server.serve() => panic!("server stopped: {result:?}"),
+        result = timeout(Duration::from_secs(5), check) => result.unwrap(),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn save_failure_reports_error() {
+async fn unreadable_config_rejects_edits_before_mutation() {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -2137,17 +2597,19 @@ async fn save_failure_reports_error() {
         let control = free_port();
         let public_tcp = free_port();
 
-        // A config path whose parent is a regular file: every atomic save fails
-        // because the temp file cannot be created under a non-directory.
+        // Replacing the parent with a regular file makes the config unreadable.
         let blocker = std::env::temp_dir().join(format!(
             "zeronat-blocker-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::write(&blocker, b"x").unwrap();
+        std::fs::create_dir(&blocker).unwrap();
         let mut settings = cli_settings(control, vec![public_tcp], vec![]);
         settings.config_path = Some(blocker.join("server.toml"));
         tokio::spawn(zeronat::server::run(settings));
+        fetch_snapshot(control).await;
+        std::fs::remove_dir(&blocker).unwrap();
+        std::fs::write(&blocker, b"x").unwrap();
 
         let (ok, msg) = admin_mutate(
             control,
@@ -2162,12 +2624,7 @@ async fn save_failure_reports_error() {
         assert!(!ok, "a save to an unwritable path must report failure");
         assert!(msg.contains("rejected config save"), "msg was: {msg}");
 
-        // The mutation still applied in memory despite the save failure.
-        let snap = fetch_snapshot(control).await;
-        assert!(
-            snap.routes.iter().any(|r| r.port == public_tcp),
-            "route must stay live in memory even though persistence failed"
-        );
+        assert!(fetch_snapshot(control).await.routes.is_empty());
 
         std::fs::remove_file(&blocker).ok();
     };

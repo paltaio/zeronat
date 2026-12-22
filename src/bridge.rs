@@ -793,9 +793,16 @@ impl TapSwitch {
     /// reap) and exit, ending the switch's inbound path. Each frame is read into
     /// a buffer a port handed back, or the one the last flood left over.
     pub async fn read_loop(self: Arc<Self>) {
+        let _ = self.read_until_error().await;
+    }
+
+    pub(crate) async fn read_until_error(self: Arc<Self>) -> crate::Result<()> {
         let tap = match &self.device {
             SwitchDevice::Tap(tap) => tap,
-            SwitchDevice::Raw(raw) => return raw.read_loop(&self).await,
+            SwitchDevice::Raw(raw) => {
+                raw.read_loop(&self).await;
+                return Ok(());
+            }
         };
         let mut returns = self
             .returns
@@ -804,13 +811,15 @@ impl TapSwitch {
             .take()
             .unwrap_or_else(|| mpsc::channel(1).1);
         let mut spare = Vec::new();
+        let mut batch = crate::tasks::ReceiveBatch::default();
         loop {
+            batch.step().await;
             let mut frame = returns
                 .try_recv()
                 .unwrap_or_else(|_| std::mem::take(&mut spare));
-            if tap.read_frame_into(&mut frame).await.is_err() {
+            if let Err(error) = tap.read_frame_into(&mut frame).await {
                 self.close();
-                return;
+                return Err(error);
             }
             // Single-port fast path: with exactly one client attached, forward the
             // frame untouched without parsing. This preserves `--tun` (raw L3, no

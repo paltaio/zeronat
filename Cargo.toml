@@ -35,6 +35,7 @@ zeronat-secret = { path = "crates/secret" }
 # Used by the Linux TAP bridge and the unix interactive console (termios/ioctl).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook-registry = "1.4"
 
 [dev-dependencies]
 blake2 = { version = "0.10", default-features = false }

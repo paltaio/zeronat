@@ -4,6 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use tokio::sync::{oneshot, Semaphore};
+
+type Stamp = Option<(SystemTime, u64)>;
+
 /// How often a polled file is checked.
 const POLL: Duration = Duration::from_secs(2);
 /// Quiet time after the last event before an edit counts as finished, so a
@@ -15,10 +19,13 @@ pub(crate) struct FileWatch {
     path: PathBuf,
     #[cfg(target_os = "linux")]
     inotify: Option<inotify::Watch>,
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Stamp,
+    check: Option<oneshot::Receiver<Stamp>>,
+    #[cfg(test)]
+    pub(crate) before_stamp: Option<Box<dyn FnOnce() + Send>>,
 }
 
-fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+fn stamp(path: &Path) -> Stamp {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
@@ -39,7 +46,10 @@ impl FileWatch {
             path: path.to_path_buf(),
             #[cfg(target_os = "linux")]
             inotify,
-            stamp: stamp(path),
+            stamp: None,
+            check: None,
+            #[cfg(test)]
+            before_stamp: None,
         }
     }
 
@@ -56,11 +66,37 @@ impl FileWatch {
                         POLL.as_secs()
                     );
                     self.inotify = None;
-                    self.stamp = stamp(&self.path);
                 }
             }
         }
         self.poll().await;
+    }
+
+    // A stalled stat must not hold up runtime teardown. Keep the receiver
+    // across cancelled waits and limit outstanding checks across server restarts.
+    async fn poll_stamp(&mut self) -> Stamp {
+        static CHECKS: Semaphore = Semaphore::const_new(16);
+        if self.check.is_none() {
+            let permit = CHECKS.acquire().await.ok()?;
+            let path = self.path.clone();
+            let (done, check) = oneshot::channel();
+            #[cfg(test)]
+            let before_stamp = self.before_stamp.take();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _permit = permit;
+                    #[cfg(test)]
+                    if let Some(before_stamp) = before_stamp {
+                        before_stamp();
+                    }
+                    let _ = done.send(stamp(&path));
+                })
+                .ok()?;
+            self.check = Some(check);
+        }
+        let result = self.check.as_mut()?.await;
+        self.check = None;
+        result.ok().flatten()
     }
 
     /// Return once the file differs from the last change seen and has looked
@@ -69,7 +105,7 @@ impl FileWatch {
         let mut last = self.stamp;
         loop {
             tokio::time::sleep(POLL).await;
-            let now = stamp(&self.path);
+            let now = self.poll_stamp().await;
             let settled = now == last;
             last = now;
             if settled && now.is_some() && now != self.stamp {
@@ -118,7 +154,7 @@ mod inotify {
                 libc::inotify_add_watch(
                     fd.as_raw_fd(),
                     dir.as_ptr(),
-                    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
+                    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_ATTRIB,
                 )
             };
             if wd < 0 {
@@ -215,6 +251,10 @@ mod tests {
         assert!(tokio::time::timeout(soon, watch.changed()).await.is_err());
 
         std::fs::write(&path, "b").unwrap();
+        tokio::time::timeout(soon, watch.changed()).await.unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         tokio::time::timeout(soon, watch.changed()).await.unwrap();
 
         let tmp = dir.join("server.toml.tmp");

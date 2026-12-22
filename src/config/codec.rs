@@ -12,7 +12,7 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::client::Transport;
 use crate::proto::Proto;
@@ -108,7 +108,7 @@ fn lex_string(value: &str, n: usize) -> Result<(String, &str)> {
                     }
                 }
             }
-            c if (c as u32) < 0x20 => {
+            c if invalid_string_char(c) => {
                 return Err(err(n, "control character in string"));
             }
             c => out.push(c),
@@ -193,6 +193,17 @@ pub(crate) fn parse_bool(value: &str, n: usize) -> Result<bool> {
 
 pub(crate) fn err(line: usize, msg: &str) -> crate::Error {
     errf!("config line {line}: {msg}")
+}
+
+fn invalid_string_char(c: char) -> bool {
+    c < ' '
+}
+
+pub(crate) fn validate_string(value: &str) -> Result<()> {
+    if value.chars().any(invalid_string_char) {
+        return Err("control character in config string".into());
+    }
+    Ok(())
 }
 
 /// Double-quote a string, escaping `"` and `\`.
@@ -502,6 +513,10 @@ pub fn quarantine(path: &Path) -> Option<std::path::PathBuf> {
 /// mode before the rename (owner-only for a fresh file: every config carries
 /// secrets), so a save never widens the file's permissions.
 pub fn save_atomic(path: &Path, text: &str) -> Result<()> {
+    save_atomic_with_abort(path, text, &AtomicBool::new(false))
+}
+
+pub(crate) fn save_atomic_with_abort(path: &Path, text: &str, aborted: &AtomicBool) -> Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -531,6 +546,9 @@ pub fn save_atomic(path: &Path, text: &str) -> Result<()> {
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        if aborted.load(Ordering::Acquire) {
+            return Err("config save cancelled before rename".into());
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
     };
@@ -540,10 +558,10 @@ pub fn save_atomic(path: &Path, text: &str) -> Result<()> {
         return Err(errf!("save {}: {e}", path.display()));
     }
 
-    // Fsync the directory so the rename is durable across a crash. Best-effort:
-    // the data file is already fsynced and in place.
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| {
+        errf!(
+            "save {}: renamed file, durability indeterminate after directory sync failed: {e}",
+            path.display()
+        )
+    })
 }

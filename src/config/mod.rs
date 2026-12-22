@@ -290,6 +290,26 @@ pub fn load(path: &Path) -> std::result::Result<ServerConfig, LoadError> {
     codec::load(path, parse)
 }
 
+/// Identify malformed input from the same read that failed to parse it.
+pub fn load_for_recovery(
+    path: &Path,
+) -> std::result::Result<ServerConfig, (LoadError, Option<[u8; 32]>)> {
+    load_optional_for_recovery(path).map(Option::unwrap_or_default)
+}
+
+pub(crate) type FileRead = std::result::Result<Option<ServerConfig>, (LoadError, Option<[u8; 32]>)>;
+
+/// Keep a missing file distinct from an intentional edit to an empty file.
+pub(crate) fn load_optional_for_recovery(path: &Path) -> FileRead {
+    let mut malformed = None;
+    codec::load(path, |text| {
+        parse(text).map(Some).inspect_err(|_| {
+            malformed = Some(crate::hash::blake2s(&[text.as_bytes()]));
+        })
+    })
+    .map_err(|error| (error, malformed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::codec::COUNTER;

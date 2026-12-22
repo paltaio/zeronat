@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{unix::AsyncFd, Interest, Ready};
@@ -798,6 +799,9 @@ struct Drops {
 
 pub struct RawPacket {
     fd: AsyncFd<OwnedFd>,
+    // Aborted relays may retain the packet socket until their next poll.
+    firewall: Option<Arc<super::EbtablesGuard>>,
+    iface_lock: Option<Arc<super::RawIfaceLock>>,
     ifindex: i32,
     iface_mac: Mac,
     iface_mtu: usize,
@@ -926,11 +930,22 @@ fn recv_packet(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, u8)> {
 }
 
 impl RawPacket {
+    pub(crate) fn retain_guards(
+        &mut self,
+        firewall: Option<Arc<super::EbtablesGuard>>,
+        lock: Arc<super::RawIfaceLock>,
+    ) {
+        self.firewall = firewall;
+        self.iface_lock = Some(lock);
+    }
+
     #[cfg(test)]
     pub(crate) fn test_socket(fd: OwnedFd, iface_mac: Mac, iface_mtu: usize) -> Result<Self> {
         attach_filter(fd.as_raw_fd(), &[])?;
         Ok(Self {
             fd: register_socket(fd)?,
+            firewall: None,
+            iface_lock: None,
             ifindex: 0,
             iface_mac,
             iface_mtu,
@@ -974,6 +989,8 @@ impl RawPacket {
         let down = bind_and_drain(fd.as_raw_fd(), index)?;
         let raw = Self {
             fd: register_socket(fd)?,
+            firewall: None,
+            iface_lock: None,
             ifindex: index,
             iface_mac,
             iface_mtu: mtu as usize,
@@ -1054,7 +1071,9 @@ impl RawPacket {
         }
         buf.clear();
         buf.resize(cap, 0);
+        let mut batch = crate::tasks::ReceiveBatch::default();
         loop {
+            batch.step().await;
             if *shutdown.borrow() {
                 return Ok(ReadOutcome::Shutdown);
             }
@@ -1567,6 +1586,8 @@ mod tests {
         let probe = UnixDatagram::from(fd.try_clone()?);
         let raw = RawPacket {
             fd: register_socket(fd)?,
+            firewall: None,
+            iface_lock: None,
             ifindex: 0,
             iface_mac: WAN,
             iface_mtu: 1500,

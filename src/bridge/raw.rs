@@ -423,7 +423,9 @@ impl RawBridge {
     async fn receive(&self, switch: &TapSwitch) {
         let mut shutdown = self.shutdown.clone();
         let mut buf = Vec::with_capacity(self.packet.rx_buf_cap());
+        let mut batch = crate::tasks::ReceiveBatch::default();
         while !switch.closed.load(Ordering::Acquire) {
+            batch.step().await;
             match self.packet.read_frame_into(&mut buf, &mut shutdown).await {
                 Ok(ReadOutcome::Frame) => self.ingress(switch, &buf),
                 Ok(ReadOutcome::Shutdown) => break,

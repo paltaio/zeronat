@@ -455,6 +455,7 @@ impl Drop for BridgeGuard {
 
 /// Shared per-(socket,peer) multiplexing state.
 pub struct Session {
+    tasks: crate::tasks::TaskTracker,
     send_tx: mpsc::Sender<Outbound>,
     convs: ConvMap,  // conv id -> inbound packets
     dgrams: ConvMap, // tag -> [nonce][ct] bodies
@@ -467,6 +468,13 @@ pub struct Session {
     // learn and ping-pong the same client's MAC.
     bridge_attached: Arc<AtomicBool>,
     incoming_permits: Option<Arc<Semaphore>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.tasks.stop();
+        self.tasks.abort();
+    }
 }
 
 impl Session {
@@ -482,7 +490,7 @@ impl Session {
             key: conv,
         };
         let kcp = new_kcp(conv, self.send_tx.clone(), class);
-        crate::spawn(async move {
+        self.tasks.spawn(async move {
             let _guard = guard;
             drive_conv(
                 kcp,
@@ -506,8 +514,15 @@ impl Session {
     /// `ConvGuard` erases that key on exit without checking identity, so it
     /// would take the replacement's map entry with it.
     pub fn close(&self) {
+        self.tasks.stop();
         self.convs.lock().unwrap().clear();
         self.dgrams.lock().unwrap().clear();
+    }
+
+    /// Wait until the writer and all conversation drivers have released their resources.
+    pub async fn close_and_wait(&self) {
+        self.close();
+        self.tasks.wait().await;
     }
 
     /// True once the session carries no live conv or dgram (and never did, or all
@@ -708,7 +723,7 @@ pub fn session_from(
     local: Option<LocalAddr>,
     first_conv: u32,
 ) -> Arc<Session> {
-    session_from_inner(socket, peer, local, first_conv, None)
+    session_from_inner(socket, peer, local, first_conv, None, Default::default())
 }
 
 /// Build a server-side session whose peer-initiated convs must claim a global
@@ -719,8 +734,16 @@ pub(crate) fn admitted_session_from(
     local: Option<LocalAddr>,
     first_conv: u32,
     incoming_permits: Arc<Semaphore>,
+    tasks: crate::tasks::TaskTracker,
 ) -> Arc<Session> {
-    session_from_inner(socket, peer, local, first_conv, Some(incoming_permits))
+    session_from_inner(
+        socket,
+        peer,
+        local,
+        first_conv,
+        Some(incoming_permits),
+        tasks,
+    )
 }
 
 fn session_from_inner(
@@ -729,10 +752,12 @@ fn session_from_inner(
     local: Option<LocalAddr>,
     first_conv: u32,
     incoming_permits: Option<Arc<Semaphore>>,
+    tasks: crate::tasks::TaskTracker,
 ) -> Arc<Session> {
     let (send_tx, send_rx) = mpsc::channel(SOCKET_SEND_CAP);
-    crate::spawn(socket_writer(socket, peer, local, send_rx));
+    tasks.spawn(socket_writer(socket, peer, local, send_rx));
     Arc::new(Session {
+        tasks,
         send_tx,
         convs: Arc::new(Mutex::new(HashMap::new())),
         dgrams: Arc::new(Mutex::new(HashMap::new())),

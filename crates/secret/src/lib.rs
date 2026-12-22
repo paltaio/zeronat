@@ -30,6 +30,10 @@ pub mod test_hooks {
     }
 
     impl Counters {
+        pub fn entropy_path(&self) -> &std::path::Path {
+            &self.entropy
+        }
+
         pub fn set(&self, value: &str) {
             let next = self.dir.join("next");
             fs::write(&next, value).unwrap();

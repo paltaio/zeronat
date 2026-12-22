@@ -86,6 +86,12 @@ server options:
   --tap <NAME>        L2 bridge mode (Linux only): create/attach this TAP device
   --tap-mtu <N>       TAP/TUN MTU (default: 1400; alias --tun-mtu)
   --bridge <NAME>     Enslave the TAP to this existing bridge
+  --raw-iface <IFACE> Bridge PPPoE on a Linux Ethernet interface
+  --raw-bridge <BRIDGE>  Check the parent bridge for MAC conflicts at startup
+  --raw-ebtables      Block LAN flooding to reserved WAN MACs with ebtables
+  --allow-legacy-urandom  Allow /dev/urandom on old Linux without /dev/random
+  --workers <N>       Runtime threads (1 for a single-threaded runtime)
+  --exit-after <SECS> Stop after this many seconds of serving
   --kcp-window <N>    KCP window in segments for the udp transport (default: 256,
                       range 32-4096; or env ZERONAT_KCP_WINDOW). Both ends must
                       set it; raising it lifts the per-connection ceiling on an
@@ -257,6 +263,10 @@ struct ClientArgs {
 }
 
 struct ServerArgs {
+    raw: Option<zeronat::tap::RawConfig>,
+    workers: Option<usize>,
+    exit_after: Option<u64>,
+    allow_legacy_urandom: bool,
     bind: Option<Ipv4Addr>,
     control: Option<u16>,
     seed: Option<String>,
@@ -605,8 +615,9 @@ enum Kind {
     U16(u8),
     /// A repeatable u16 value; appends to `ports[i]`.
     Port(u8),
-    /// A positive integer; sets `sizes[i]`.
+    /// A nonnegative integer; sets `sizes[i]`.
     Size(u8),
+    PosSize(u8),
     /// An IPv4 address; sets `ipv4s[i]`.
     Ipv4(u8),
     /// `server --server dht`.
@@ -630,7 +641,7 @@ struct Parsed {
     lists: [Vec<String>; 2],
     u16s: [Option<u16>; 2],
     ports: [Vec<u16>; 3],
-    sizes: [Option<usize>; 2],
+    sizes: [Option<usize>; 3],
     ipv4s: [Option<Ipv4Addr>; 2],
     dht: bool,
     clients: Vec<zeronat::config::CfgClient>,
@@ -677,6 +688,13 @@ fn walk(
             Kind::Port(i) => {
                 p.ports[i as usize].push(parsed(iter, name, "a u16", u16::MAX.into())? as u16)
             }
+            Kind::PosSize(i) => {
+                let n = parsed(iter, name, "a positive integer", usize::MAX as u64)?;
+                if n == 0 {
+                    return Err(errf!("{name} must be a positive integer"));
+                }
+                p.sizes[i as usize] = Some(n as usize);
+            }
             Kind::Size(i) => {
                 p.sizes[i as usize] =
                     Some(parsed(iter, name, "a positive integer", usize::MAX as u64)? as usize)
@@ -713,7 +731,8 @@ fn walk(
 const SERVER_FLAGS: Table = Table {
     names: "-h --help --bind --config --server --announce-ip --announce-port --control --seed \
             --secret --discovery --client --admin-secret --kcp-window --id --tcp --udp --tap \
-            --tap-mtu --bridge --tun --except --exit --exit-iface",
+            --tap-mtu --bridge --tun --except --exit --exit-iface \
+            --raw-iface --raw-bridge --raw-ebtables --allow-legacy-urandom --workers --exit-after",
     kinds: &[
         Kind::Help,
         Kind::Help,
@@ -739,6 +758,12 @@ const SERVER_FLAGS: Table = Table {
         Kind::Port(2),
         Kind::Switch(1),
         Kind::Str(9),
+        Kind::Str(10),
+        Kind::Str(11),
+        Kind::Switch(2),
+        Kind::Switch(3),
+        Kind::PosSize(1),
+        Kind::PosSize(2),
     ],
 };
 
@@ -979,6 +1004,9 @@ fn parse_client_admin(iter: Args) -> Result<Cmd> {
 #[inline(never)]
 fn parse_server(iter: Args) -> Result<Cmd> {
     let mut p = walk(iter, &SERVER_FLAGS, None)?;
+    if p.sizes[2].is_some_and(|n| n > u32::MAX as usize) {
+        return Err("--exit-after must be at most 4294967295 seconds".into());
+    }
 
     apply_kcp_window(p.strs[5].take())?;
 
@@ -1011,7 +1039,39 @@ fn parse_server(iter: Args) -> Result<Cmd> {
         }
     }
 
-    let [tun, exit, ..] = p.switches;
+    let [tun, exit, ebtables, allow_legacy_urandom, ..] = p.switches;
+    let raw = if let Some(iface) = p.strs[10].take() {
+        if !cfg!(target_os = "linux") {
+            return Err("--raw-iface is only supported on Linux".into());
+        }
+        if tun
+            || exit
+            || p.strs[7..=9].iter().any(Option::is_some)
+            || p.sizes[0].is_some()
+            || p.ports.iter().any(|ports| !ports.is_empty())
+        {
+            return Err(
+                "--raw-iface conflicts with TAP, TUN, bridge, exit and port forwarding options"
+                    .into(),
+            );
+        }
+        zeronat::tap::validate_iface_name(&iface)?;
+        let bridge = p.strs[11].take();
+        if let Some(name) = &bridge {
+            zeronat::tap::validate_iface_name(name)?;
+        }
+        Some(zeronat::tap::RawConfig {
+            iface,
+            bridge,
+            ebtables,
+            lock_dir: None,
+        })
+    } else {
+        if ebtables || p.strs[11].is_some() {
+            return Err("--raw-bridge and --raw-ebtables require --raw-iface".into());
+        }
+        None
+    };
     if tun && p.strs[8].is_some() {
         return Err("--bridge applies to --tap only, not --tun".into());
     }
@@ -1021,6 +1081,10 @@ fn parse_server(iter: Args) -> Result<Cmd> {
         p.strs;
     let [tcp, udp, except] = p.ports;
     Ok(Cmd::Server(Box::new(ServerArgs {
+        raw,
+        allow_legacy_urandom,
+        workers: p.sizes[1],
+        exit_after: p.sizes[2].map(|n| n as u64),
         bind: p.ipv4s[0],
         control: p.u16s[1],
         seed,
@@ -1210,9 +1274,8 @@ fn parse_admin(iter: Args) -> Result<Cmd> {
     })
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run_main().await {
+fn main() {
+    if let Err(e) = start() {
         // Print via Display, not Debug. The size-optimized release build
         // (-Zfmt-debug=none) compiles Debug formatting to nothing, so a
         // `main() -> Result` would surface every fatal error as a blank line.
@@ -1221,8 +1284,46 @@ async fn main() {
     }
 }
 
-async fn run_main() -> Result<()> {
+fn start() -> Result<()> {
+    use tokio::runtime::Builder;
     let cmd = parse_args()?;
+    let is_server = matches!(cmd, Cmd::Server(_));
+    let workers = if let Cmd::Server(args) = &cmd {
+        if args.allow_legacy_urandom {
+            zeronat::secret::set_allow_legacy_urandom(true);
+        }
+        args.workers
+    } else {
+        None
+    };
+    let mut builder = match workers {
+        Some(1) => Builder::new_current_thread(),
+        Some(n) => {
+            let mut builder = Builder::new_multi_thread();
+            builder.worker_threads(n);
+            builder
+        }
+        #[cfg(target_arch = "mips")]
+        None => Builder::new_current_thread(),
+        #[cfg(not(target_arch = "mips"))]
+        None => Builder::new_multi_thread(),
+    };
+    let rt = builder.enable_all().build()?;
+    let result = rt.block_on(run_main(cmd));
+    if is_server {
+        shutdown_server_runtime(rt);
+    }
+    result
+}
+
+fn shutdown_server_runtime(rt: tokio::runtime::Runtime) {
+    rt.shutdown_timeout(std::time::Duration::from_millis(250));
+}
+
+async fn run_main(cmd: Cmd) -> Result<()> {
+    if matches!(cmd, Cmd::Server(_)) {
+        return run(cmd).await;
+    }
     tokio::select! {
         r = run(cmd) => r,
         _ = shutdown() => Ok(()),
@@ -1298,6 +1399,8 @@ fn load_client_file(path: &std::path::Path) -> Result<Box<ClientConfig>> {
 #[inline(never)]
 fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
     let ServerArgs {
+        raw,
+        exit_after,
         bind,
         control,
         seed,
@@ -1318,6 +1421,7 @@ fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
         announce_ip,
         announce_port,
         config,
+        ..
     } = args;
     // A valid config is authoritative. The recovery for a broken one
     // depends on why it broke: a missing file is a normal first boot
@@ -1327,23 +1431,27 @@ fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
     // or transient IO) is fatal, because falling back here would let the
     // next mutation overwrite intact state we never managed to read.
     let mut self_healed = false;
+    let mut malformed_config = None;
     let file = match &config {
-        Some(path) => match zeronat::config::load(path) {
+        Some(path) => match zeronat::config::load_for_recovery(path) {
             Ok(cfg) => cfg,
-            Err(zeronat::config::LoadError::Malformed(e)) => {
+            Err((zeronat::config::LoadError::Malformed(e), digest)) => {
                 match zeronat::config::quarantine(path) {
                     Some(b) => zeronat::elog!(
                         "config: {e}; moved aside to {}; starting from command-line settings and rewriting on the next change",
                         b.display()
                     ),
-                    None => zeronat::elog!(
-                        "config: {e}; could not set the file aside; starting from command-line settings and overwriting on the next change"
-                    ),
+                    None => {
+                        malformed_config = digest;
+                        zeronat::elog!(
+                            "config: {e}; could not set the file aside; using command-line settings until the next edit"
+                        );
+                    }
                 }
                 self_healed = true;
                 zeronat::config::ServerConfig::default()
             }
-            Err(zeronat::config::LoadError::Unreadable(e)) => return Err(e),
+            Err((zeronat::config::LoadError::Unreadable(e), _)) => return Err(e),
         },
         None => zeronat::config::ServerConfig::default(),
     };
@@ -1494,6 +1602,17 @@ fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
         })
         .collect();
 
+    if raw.is_some()
+        && (!listeners.is_empty()
+            || !routes.is_empty()
+            || file.exit.is_some()
+            || file.exit_iface.is_some())
+    {
+        return Err(
+            "--raw-iface conflicts with configured listeners, routes, exit or exit_iface".into(),
+        );
+    }
+
     // Validate against the merged set. --tun owns every port and cannot
     // coexist with --tap or any per-port forward; --tap cannot coexist
     // with forwards; a config-only server with listeners is valid.
@@ -1599,6 +1718,8 @@ fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
             )
         };
     Ok(server::ServerSettings {
+        raw,
+        exit_after,
         bind: bind_ip,
         control_port,
         secret,
@@ -1614,6 +1735,7 @@ fn server_boot(args: ServerArgs) -> Result<server::ServerSettings> {
         listeners,
         routes,
         config_path: config,
+        malformed_config,
         file_id,
         file_control,
         file_seed,
@@ -2105,6 +2227,106 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use zeronat::client::Forward;
+
+    #[test]
+    fn runtime_shutdown_bounds_stalled_blocking_work() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = std::time::Instant::now();
+        shutdown_server_runtime(rt);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn server_positive_limits_and_raw_conflicts() {
+        let parse = |args: &str| {
+            parse_server(
+                args.split_whitespace()
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
+        };
+        assert!(parse("--exit-after 4294967295").is_ok());
+        assert!(parse("--exit-after 4294967296").is_err());
+        for flag in ["--workers", "--exit-after"] {
+            for invalid in ["0", "-1", "1.1", "abc"] {
+                assert!(parse(&format!("{flag} {invalid}")).is_err());
+            }
+        }
+        for option in [
+            "--bridge br0",
+            "--tap tap0",
+            "--tun",
+            "--tap-mtu 1400",
+            "--tun-mtu 1400",
+            "--except 22",
+            "--exit",
+            "--exit-iface eth0",
+            "--tcp 80",
+            "--udp 53",
+        ] {
+            assert!(
+                parse(&format!("--raw-iface wan0 {option}")).is_err(),
+                "{option}"
+            );
+        }
+        for option in [
+            "--raw-ebtables",
+            "--raw-bridge br0",
+            "--raw-iface wan+",
+            "--raw-iface wan0 --raw-bridge br+",
+            "--raw-iface wan/0",
+            "--raw-iface 0123456789abcdef",
+            "--raw-iface a\0b",
+        ] {
+            assert!(parse(option).is_err(), "{option}");
+        }
+        if cfg!(target_os = "linux") {
+            let Cmd::Server(args) = parse("--raw-iface wan0.1 --raw-bridge br0 --raw-ebtables --workers 1 --exit-after 2 --allow-legacy-urandom").unwrap() else { panic!() };
+            assert!(args.allow_legacy_urandom && args.raw.unwrap().ebtables);
+            assert_eq!((args.workers, args.exit_after), (Some(1), Some(2)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_mode_rejects_file_topology() {
+        let path = std::env::temp_dir().join(zeronat::secret::generate().unwrap());
+        for text in [
+            "[server]\nexit = false\n",
+            "[server]\nexit_iface = \"eth0\"\n",
+            "[[listeners]]\nbind_ip = \"0.0.0.0\"\nproto = \"tcp\"\nport = 80\n",
+            "[[routes]]\nbind_ip = \"0.0.0.0\"\nproto = \"udp\"\nport = 53\nclient = \"dns\"\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let args = [
+                "--raw-iface",
+                "wan0",
+                "--secret",
+                &"01".repeat(32),
+                "--config",
+                path.to_str().unwrap(),
+            ]
+            .map(String::from);
+            let Cmd::Server(args) = parse_server(Vec::from(args).into_iter()).unwrap() else {
+                panic!()
+            };
+            let error = server_boot(*args).err().unwrap();
+            assert!(error.to_string().contains("--raw-iface"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn runtime_secret_accepts_only_32_byte_hex() {

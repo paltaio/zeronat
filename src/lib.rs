@@ -56,6 +56,7 @@ pub mod server;
 #[cfg(unix)]
 pub(crate) mod spawn;
 pub mod tap;
+mod tasks;
 #[cfg(all(feature = "tui", unix))]
 pub mod tui;
 pub mod upgrade;

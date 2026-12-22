@@ -331,6 +331,8 @@ mod pty {
             seed: None,
             held_window: Duration::ZERO,
             server_id: "0".into(),
+            raw: None,
+            exit_after: None,
             tap: None,
             tun: None,
             dht: None,
@@ -364,6 +366,7 @@ mod pty {
                 })
                 .collect(),
             config_path: None,
+            malformed_config: None,
             file_id: None,
             file_control: None,
             file_seed: None,
