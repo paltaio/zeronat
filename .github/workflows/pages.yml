@@ -57,13 +57,16 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-linux-musl
+          - i686-unknown-linux-musl
           - aarch64-unknown-linux-musl
-          - armv7-unknown-linux-musleabihf
+          - armv5te-unknown-linux-musleabi
           - arm-unknown-linux-musleabihf
-          - mips-unknown-linux-gnu
-          - mipsel-unknown-linux-gnu
-          - mips64-unknown-linux-gnuabi64
-          - mips64el-unknown-linux-gnuabi64
+          - armv7-unknown-linux-musleabihf
+          - riscv64gc-unknown-linux-musl
+          - mips-unknown-linux-musl
+          - mipsel-unknown-linux-musl
+          - mips64-unknown-linux-muslabi64
+          - mips64el-unknown-linux-muslabi64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -73,10 +76,10 @@ jobs:
           toolchain: nightly
           components: rust-src
 
-      - name: Install cross
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          tool: cross
+          version: 0.16.0
 
       - name: Require the release public key
         env:
@@ -86,12 +89,10 @@ jobs:
 
       - name: Build installer
         env:
-          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no'
           ZERONAT_RELEASE_PUBKEY: ${{ vars.ZERONAT_RELEASE_PUBKEY }}
         run: |
-          cross build --release --locked \
-            -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size \
-            --target ${{ matrix.target }} -p zeronat-installer
+          ./build.sh --package zeronat-installer "${{ matrix.target }}"
+          grep -aFq 'zeronat-release-v1' "target/${{ matrix.target }}/release/zeronat-installer" || { echo "built installer is missing the embedded release verifier"; exit 1; }
 
       - name: Stage installer
         run: install -D "target/${{ matrix.target }}/release/zeronat-installer" "out/zeronat-installer-${{ matrix.target }}"

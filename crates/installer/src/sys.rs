@@ -364,13 +364,16 @@ pub fn arch_target() -> Result<&'static str, String> {
         .unwrap_or_default();
     Ok(match m.as_str() {
         "x86_64" | "amd64" => "x86_64-unknown-linux-musl",
+        "i686" => "i686-unknown-linux-musl",
         "aarch64" | "arm64" => "aarch64-unknown-linux-musl",
         "armv7l" => "armv7-unknown-linux-musleabihf",
         "armv6l" => "arm-unknown-linux-musleabihf",
-        "mips" => "mips-unknown-linux-gnu",
-        "mipsel" => "mipsel-unknown-linux-gnu",
-        "mips64" => "mips64-unknown-linux-gnuabi64",
-        "mips64el" => "mips64el-unknown-linux-gnuabi64",
+        "armv5tel" => "armv5te-unknown-linux-musleabi",
+        "riscv64" => "riscv64gc-unknown-linux-musl",
+        "mips" => "mips-unknown-linux-musl",
+        "mipsel" => "mipsel-unknown-linux-musl",
+        "mips64" => "mips64-unknown-linux-muslabi64",
+        "mips64el" => "mips64el-unknown-linux-muslabi64",
         other => return Err(format!("unsupported arch '{other}'")),
     })
 }

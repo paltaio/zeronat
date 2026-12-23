@@ -50,17 +50,31 @@ jobs:
         target:
           - x86_64-unknown-linux-gnu
           - x86_64-unknown-linux-musl
+          - i686-unknown-linux-gnu
+          - i686-unknown-linux-musl
           - aarch64-unknown-linux-gnu
           - aarch64-unknown-linux-musl
+          - armv5te-unknown-linux-gnueabi
+          - armv5te-unknown-linux-musleabi
+          - arm-unknown-linux-gnueabi
+          - arm-unknown-linux-musleabi
           - arm-unknown-linux-gnueabihf
           - arm-unknown-linux-musleabihf
+          - armv7-unknown-linux-gnueabi
+          - armv7-unknown-linux-musleabi
           - armv7-unknown-linux-gnueabihf
           - armv7-unknown-linux-musleabihf
+          - riscv64gc-unknown-linux-gnu
+          - riscv64gc-unknown-linux-musl
           # mips (tier 3, built from source via build-std)
           - mips-unknown-linux-gnu
+          - mips-unknown-linux-musl
           - mipsel-unknown-linux-gnu
+          - mipsel-unknown-linux-musl
           - mips64-unknown-linux-gnuabi64
+          - mips64-unknown-linux-muslabi64
           - mips64el-unknown-linux-gnuabi64
+          - mips64el-unknown-linux-muslabi64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -70,10 +84,10 @@ jobs:
           toolchain: nightly
           components: rust-src
 
-      - name: Install cross
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad # v2
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          tool: cross
+          version: 0.16.0
 
       - name: Guard getrandom on 0.2.x (MIPS build needs it)
         run: |
@@ -89,47 +103,13 @@ jobs:
 
       - name: Build
         env:
-          RUSTFLAGS: '-Zlocation-detail=none -Zfmt-debug=none -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no -Cllvm-args=-enable-global-merge-func'
-          # Static non-PIE link through rustc's bundled lld, with identical
-          # code folding; the cross images ship no lld of their own.
-          MUSL_RUSTFLAGS: '-Crelocation-model=static -Ctarget-feature=+crt-static -Clinker-features=+lld -Clink-self-contained=+linker -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--build-id=none -Clink-arg=-Wl,-z,noseparate-code -Clink-arg=-Wl,--no-eh-frame-hdr -Clink-arg=-Wl,-O2'
-          # Route cross GCC to rustc's bundled lld via a -B wrapper inside /target.
-          GNU_RUSTFLAGS: '-Clink-arg=-B/target/.cross-lld -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--build-id=none -Clink-arg=-Wl,-z,noseparate-code -Clink-arg=-Wl,--no-eh-frame-hdr -Clink-arg=-Wl,-O2'
           ZERONAT_RELEASE_PUBKEY: ${{ startsWith(github.ref, 'refs/tags/') && vars.ZERONAT_RELEASE_PUBKEY || needs.throwaway-key.outputs.pubkey }}
         run: |
-          case "${{ matrix.target }}" in
-            *-musl*) RUSTFLAGS="$RUSTFLAGS $MUSL_RUSTFLAGS" ;;
-            *-gnu*)
-              mkdir -p target/.cross-lld
-              printf '#!/bin/sh\nexec /rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld -flavor gnu "$@"\n' > target/.cross-lld/ld
-              chmod +x target/.cross-lld/ld
-              RUSTFLAGS="$RUSTFLAGS $GNU_RUSTFLAGS"
-              ;;
-          esac
-          case "${{ matrix.target }}" in
-            x86_64-*|aarch64-*) RUSTFLAGS="$RUSTFLAGS -Cllvm-args=-enable-machine-outliner=always" ;;
-            armv7-*) RUSTFLAGS="$RUSTFLAGS -Ctarget-feature=+thumb-mode -Cllvm-args=-enable-machine-outliner=always" ;;
-            mips*) RUSTFLAGS="$RUSTFLAGS -Crelocation-model=static -Cllvm-args=-mips-tail-calls=1" ;;
-          esac
-          export RUSTFLAGS
-          cross build --release --locked \
-            -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size \
-            --target ${{ matrix.target }}
+          ./build.sh "${{ matrix.target }}"
+          grep -aFq 'zeronat-release-v1' "target/${{ matrix.target }}/release/zeronat" || { echo "built binary is missing the embedded release verifier"; exit 1; }
 
       - name: Package
-        run: |
-          install -D "target/${{ matrix.target }}/release/zeronat" "out/zeronat"
-          case "${{ matrix.target }}" in
-            mips*)
-              sysroot="$(rustc --print sysroot)"
-              host="$(rustc -vV | sed -n 's/^host: //p')"
-              LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-                "$sysroot/lib/rustlib/$host/bin/rust-objcopy" \
-                -R .pdr -R .comment -R .mdebug.abi32 -R .mdebug.abi64 \
-                "out/zeronat" "out/zeronat.tmp"
-              mv -f "out/zeronat.tmp" "out/zeronat"
-              ;;
-          esac
+        run: install -D "target/${{ matrix.target }}/release/zeronat" "out/zeronat"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

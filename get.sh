@@ -21,13 +21,16 @@ unsupported() {
 
 case "$(uname -m)" in
   x86_64|amd64)   T=x86_64-unknown-linux-musl ;;
+  i686)           T=i686-unknown-linux-musl ;;
   aarch64|arm64)  T=aarch64-unknown-linux-musl ;;
   armv7l)         T=armv7-unknown-linux-musleabihf ;;
   armv6l)         T=arm-unknown-linux-musleabihf ;;
-  mips)           T=mips-unknown-linux-gnu ;;
-  mipsel)         T=mipsel-unknown-linux-gnu ;;
-  mips64)         T=mips64-unknown-linux-gnuabi64 ;;
-  mips64el)       T=mips64el-unknown-linux-gnuabi64 ;;
+  armv5tel)       T=armv5te-unknown-linux-musleabi ;;
+  riscv64)        T=riscv64gc-unknown-linux-musl ;;
+  mips)           T=mips-unknown-linux-musl ;;
+  mipsel)         T=mipsel-unknown-linux-musl ;;
+  mips64)         T=mips64-unknown-linux-muslabi64 ;;
+  mips64el)       T=mips64el-unknown-linux-muslabi64 ;;
   *) unsupported "no prebuilt installer for $(uname -m)." ;;
 esac
 

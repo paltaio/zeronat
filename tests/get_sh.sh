@@ -16,10 +16,12 @@ cat > "$WORK/installer" <<EOF
 printf '%s\n' "\$@" > "$MARKER"
 EOF
 
-TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+TARGETS="x86_64-unknown-linux-musl i686-unknown-linux-musl \
+aarch64-unknown-linux-musl armv5te-unknown-linux-musleabi \
 armv7-unknown-linux-musleabihf arm-unknown-linux-musleabihf \
-mips-unknown-linux-gnu mipsel-unknown-linux-gnu \
-mips64-unknown-linux-gnuabi64 mips64el-unknown-linux-gnuabi64"
+riscv64gc-unknown-linux-musl mips-unknown-linux-musl \
+mipsel-unknown-linux-musl mips64-unknown-linux-muslabi64 \
+mips64el-unknown-linux-muslabi64"
 
 reset_site() {
   rm -f "$SITE"/* "$MARKER"
